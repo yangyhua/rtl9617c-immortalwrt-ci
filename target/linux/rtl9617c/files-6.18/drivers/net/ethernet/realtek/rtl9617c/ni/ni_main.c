@@ -1152,7 +1152,7 @@ static int rtl_ni_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, ni);
 	ret = rtl_ni_ports_register(ni);
 	if (ret) {
-		dev_err(dev, "rtl_ni_ports_register failed: %d\n", ret);
+		dev_err_probe(dev, ret, "rtl_ni_ports_register failed\n");
 		rtl_ni_ptp_cleanup();
 		rtl_te_flow_debugfs_exit(&ni->te);
 		rtl_te_flow_set_sync(&ni->te, NULL, NULL);

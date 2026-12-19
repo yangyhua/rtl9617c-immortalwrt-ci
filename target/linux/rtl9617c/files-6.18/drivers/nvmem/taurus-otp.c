@@ -7,8 +7,11 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 
-#define TAURUS_OTP_SIZE		(1 << 10)
+#define TAURUS_OTP_SIZE			(1 << 10)
+#define TAURUS_OTP_GPHY_PREFIX		0x380
+#define TAURUS_OTP_SENTINEL		0xa5
 #define TAURUS_SVC_OTP_GPHY_PATCH_READ	0x82000a0c
 
 struct taurus_otp_priv {
@@ -77,18 +80,39 @@ static int taurus_otp_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	smc_buf = kzalloc(TAURUS_OTP_SIZE, GFP_KERNEL);
+	smc_buf = kmalloc(TAURUS_OTP_SIZE, GFP_KERNEL);
 	if (!smc_buf)
 		return -ENOMEM;
 
+	/*
+	 * Legacy 2022 Taurus BL31 builds (e.g. v1.5) exit
+	 * TAURUS_SVC_OTP_GPHY_PATCH_READ via SMC_RET0 instead of
+	 * SMC_RET1(handle, 0), leaving whatever x0 the calling CPU's
+	 * previous SMC stored in EL3 cpu_context (commonly 0x42/'B' from
+	 * TAURUS_SVC_ROM_VERSION) in smc_res.a0 even though BL31 zeroed
+	 * [0..0x380) and copied OTP bytes [0x380..0x3b4).
+	 *
+	 * Pre-fill with a non-zero sentinel so we can verify whether BL31
+	 * actually populated the buffer before failing on a non-zero a0.
+	 */
+	memset(smc_buf, TAURUS_OTP_SENTINEL, TAURUS_OTP_SIZE);
 	phyaddr = virt_to_phys(smc_buf);
-	arch_sync_dma_for_device(phyaddr, TAURUS_OTP_SIZE, DMA_FROM_DEVICE);
+	arch_sync_dma_for_device(phyaddr, TAURUS_OTP_SIZE, DMA_BIDIRECTIONAL);
 	arm_smccc_smc(TAURUS_SVC_OTP_GPHY_PATCH_READ, 0, 0, phyaddr, 0, 0, 0, 0,
 		      &smc_res);
 	arch_sync_dma_for_cpu(phyaddr, TAURUS_OTP_SIZE, DMA_FROM_DEVICE);
 	if (smc_res.a0) {
-		dev_err(&pdev->dev, "OTP read via SMC failed: 0x%lx\n",
-			smc_res.a0);
+		if (memchr_inv(smc_buf, 0, TAURUS_OTP_GPHY_PREFIX)) {
+			dev_err(&pdev->dev, "OTP read via SMC failed: 0x%lx\n",
+				smc_res.a0);
+			kfree(smc_buf);
+			return -EIO;
+		}
+		dev_info(&pdev->dev,
+			 "OTP SMC returned stale status 0x%lx with valid buffer (legacy BL31), continuing\n",
+			 smc_res.a0);
+	} else if (!memchr_inv(smc_buf, TAURUS_OTP_SENTINEL, TAURUS_OTP_SIZE)) {
+		dev_err(&pdev->dev, "OTP read via SMC left buffer untouched\n");
 		kfree(smc_buf);
 		return -EIO;
 	}
