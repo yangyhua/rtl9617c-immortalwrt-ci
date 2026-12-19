@@ -192,11 +192,98 @@ jobs:
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|pon|tcpdump)" .config | head -30
 
-      # 跨分支读 main 的缓存：dev 是非默认分支，GitHub 规则允许非默认分支还原默认分支
-      # (main) 的缓存条目，反过来 main 读不到 dev 的。全部用 actions/cache/restore@v5
-      # 只读不写：dev 不再保存自己的缓存副本，省掉 10GB 仓库配额里的第二份；
-      # 还原按 restore-keys 前缀取 main 最近创建的条目（key 里的 sha 仅占位，走前缀回退）。
-      # dev 与 main 的差异（PON 补丁等）只会让对应对象 miss 重编，不影响正确性。
+      # ===== 动态缓存（v3：内容指纹寻址 + 随用随编译，dev 只读复用 main）=====
+      # dev 与 main 的 tools/toolchain/include/rules 树一致（仅 feeds 下 PON 补丁不同，不参与指纹）
+      # → 相同指纹 → 相同动态 key，直接精确命中 main 缓存。全部用 actions/cache/restore@v5 只读不写。
+      # ccache 沿用 main 的周轮换 key 前缀还原；host/toolchain 命中/回退与失效规则与 main 相同。
+      - name: Compute cache fingerprints
+        id: fp
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+
+          def add_file(h, path):
+              h.update(b'F')
+              h.update(path.encode())
+              h.update(b'\0')
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+
+          def add_tree(h, top):
+              for dirpath, dirnames, filenames in os.walk(top, topdown=True):
+                  dirnames[:] = sorted(d for d in dirnames if d != '.git')
+                  for name in sorted(filenames):
+                      p = os.path.join(dirpath, name)
+                      if os.path.isfile(p) and not os.path.islink(p):
+                          add_file(h, p.replace(os.sep, '/'))
+
+          # FW_FP: 决定 host tools / toolchain 编译方式与默认参数、且不在 tools/** 或 toolchain/** 里的构建框架
+          FW_FILES = [
+              'rules.mk',
+              'config/Config-build.in',
+              'include/autotools.mk', 'include/cmake.mk', 'include/depends.mk',
+              'include/download.mk', 'include/hardening.mk', 'include/host-build.mk',
+              'include/meson.mk', 'include/prereq.mk', 'include/prereq-build.mk',
+              'include/quilt.mk', 'include/rust-host-build.mk', 'include/shell.sh',
+              'include/subdir.mk', 'include/toolchain-build.mk', 'include/unpack.mk',
+              'include/verbose.mk',
+          ]
+          h = hashlib.sha256()
+          for rel in FW_FILES:
+              if os.path.isfile(rel):
+                  add_file(h, rel)
+          fw_fp = h.hexdigest()[:24]
+
+          # PKG_FP: 影响 package/feed 里 host 包（staging_dir/hostpkg）编译方式的包框架
+          PKG_FILES = [
+              'include/package.mk', 'include/package-defaults.mk', 'include/package-dumpinfo.mk',
+          ]
+          h = hashlib.sha256()
+          for rel in PKG_FILES:
+              if os.path.isfile(rel):
+                  add_file(h, rel)
+          pkg_fp = h.hexdigest()[:24]
+
+          h = hashlib.sha256(); add_tree(h, 'tools')
+          tools_fp = h.hexdigest()[:24]
+
+          h = hashlib.sha256(); add_tree(h, 'toolchain')
+          tc_fp = h.hexdigest()[:24]
+
+          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}\n{pkg_fp}'.encode()).hexdigest()[:24]
+          tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'fw_fp={fw_fp}\n')
+              f.write(f'host_fp={host_fp}\n')
+              f.write(f'tc_fp={tc_key_fp}\n')
+          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp}")
+          PY
+
+      - name: Restore framework probe (main)
+        id: probe
+        uses: actions/cache/restore@v5
+        with:
+          path: .ci-meta
+          key: fwprobe-rtl9617c-v3-${{ steps.fp.outputs.fw_fp }}
+          restore-keys: |
+            fwprobe-rtl9617c-v3-
+
+      - name: Check framework fingerprint
+        id: fwcheck
+        run: |
+          cur='${{ steps.fp.outputs.fw_fp }}'
+          old=''
+          if [ -f .ci-meta/fw_fp ]; then old=$(tr -d '\r\n' < .ci-meta/fw_fp); fi
+          if [ "$old" = "$cur" ]; then
+            echo "fw_changed=false" >> "$GITHUB_OUTPUT"
+            echo "framework fingerprint unchanged ($cur)"
+          else
+            echo "fw_changed=true" >> "$GITHUB_OUTPUT"
+            echo "framework fingerprint changed: old='${old:-<none>}' -> new='$cur'"
+          fi
+
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env，
       # 因此缓存路径必须是 .ccache（相对 GITHUB_WORKSPACE=TOPDIR），与 make 实际写入目录一致。
       - name: Restore ccache (main)
@@ -207,28 +294,49 @@ jobs:
           restore-keys: |
             ccache-rtl9617c-
 
-      # 工具链缓存与选包/源码补丁无关（同 target 同一套 toolchain），直接复用 main 的。
+      # 工具链缓存与选包/源码补丁无关（同 target 同一套 toolchain），用相同动态 key 精确命中 main 的。
       - name: Restore toolchain (main)
+        id: tc_cache
         uses: actions/cache/restore@v5
         with:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-${{ github.sha }}
+          key: toolchain-rtl9617c-v3-${{ steps.fp.outputs.tc_fp }}
           restore-keys: |
-            toolchain-rtl9617c-
+            toolchain-rtl9617c-v3-
 
       # host 工具（cmake/LLVM/rust host 等编译产物）同样与选包无关，复用 main 的。
       - name: Restore host tools (main)
+        id: host_cache
         uses: actions/cache/restore@v5
         with:
           path: |
             staging_dir/host
             staging_dir/hostpkg
             build_dir/host
-          key: host-rtl9617c-${{ github.sha }}
+          key: host-rtl9617c-v3-${{ steps.fp.outputs.host_fp }}
           restore-keys: |
-            host-rtl9617c-
+            host-rtl9617c-v3-
+
+      # 分层失效判定同 main（cache-hit 仅精确命中为 'true'）：
+      # - 框架变 → 清掉还原出的旧 host/toolchain 冷编（dev 不保存缓存，只影响本次耗时）；
+      # - 仅 toolchain 变 → 清 toolchain；仅 tools 变 → 保留 host 快照按包级哈希增量重编。
+      - name: Invalidate stale cache layers
+        run: |
+          set -euo pipefail
+          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
+          echo "  tc matched key: ${{ steps.tc_cache.outputs.cache-matched-key }}"
+          echo "  host matched key: ${{ steps.host_cache.outputs.cache-matched-key }}"
+          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ]; then
+            echo "==> framework changed: clear host tools + toolchain for a cold rebuild"
+            rm -rf build_dir/host staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
+          elif [ "${{ steps.tc_cache.outputs.cache-hit }}" != "true" ]; then
+            echo "==> toolchain cache miss: clear toolchain layers for a cold rebuild (host cache kept)"
+            rm -rf build_dir/toolchain-* staging_dir/toolchain-*
+          else
+            echo "==> fingerprints match cached layers; changed tool packages will rebuild individually"
+          fi
 
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
