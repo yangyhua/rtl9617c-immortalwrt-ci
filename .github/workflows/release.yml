@@ -48,7 +48,7 @@ jobs:
     # ubuntu-latest 只有 clang 20+，其 lld orphan-section 处理会导致 PE code overlaps mailbox 链接失败
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    # 加速：同一 target/subtarget，单 job 一次编译产出（dev 只出 PT1500-H10 h10 单设备）
+    # 加速：同一 target/subtarget，单 job 一次编译产出全部 8 个设备（极简包集）
     # 避免 matrix 并行时把相同的工具链与软件包重复编译 8 遍
     steps:
       - name: Checkout
@@ -123,8 +123,15 @@ jobs:
           # 多设备模式：TARGET_MULTI_PROFILE 在 "Target Profile" choice 中与单设备互斥；
           # 选中后设备用 Target Devices 菜单下的 TARGET_DEVICE_* 符号多选（target-metadata.pl）
           CONFIG_TARGET_MULTI_PROFILE=y
-          # dev 分支只出 Youhua PT1500-H10（h10 2.5G 单设备）
+          # 全部 8 个设备 profile（与标准版相同的多设备出包，单次 make 同时产出；包集为极简版）
           CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h10_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h01_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_h10_cu_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_r10_4ge=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_PACKAGE_luci=y
           # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 argon）
@@ -244,7 +251,7 @@ jobs:
           # 校验与元数据
           cp -v ${TGT}/sha256sums "$OUT/" 2>/dev/null || true
           cp -v ${TGT}/profiles.json "$OUT/" 2>/dev/null || true
-          cp -v .config "$OUT/config-dev-pt1500-h10.config"
+          cp -v .config "$OUT/config-dev-all-devices.config"
           # 构建日志（失败时用于排查）
           shopt -s globstar nullglob
           for f in logs/**/*; do
@@ -297,15 +304,26 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('dev-{0}', steps.stamp.outputs.stamp) }}
           name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Dev {0}', steps.stamp.outputs.stamp) }}
           body: |
-            ## dev 极简版固件（PT1500-H10 专用）
-            dev 分支发布 **极简版固件**：仅保留能上网、能管理 PON、能抓包的最小 LuCI 环境——LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘。含 pon-control 数据面与 MIB 调试补丁。
-            文件名带 **-dev** 后缀，仅支持 Youhua PT1500-H10 (2.5G)（设备标识 `youhua_pt1500_h10_2p5g`），与 main 标准版共存互不覆盖。格式：
-            `immortalwrt-<日期YYMMDD>-rtl9617c-generic-youhua_pt1500_h10_2p5g-<类型>-dev.itb`
+            ## dev 极简版固件（全部 8 设备）
+            dev 分支发布 **极简版固件**：保留能上网、能管理 PON、能抓包的最小 LuCI 环境——LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘。含 pon-control 数据面与 MIB 调试补丁。
+            一次构建产出全部 8 个设备，文件名带 **-dev** 后缀，与 main 标准版共存互不覆盖。格式：
+            `immortalwrt-<日期YYMMDD>-rtl9617c-generic-<设备>-<类型>-dev.itb`
+
+            | 设备 | 文件名中的设备标识 |
+            |---|---|
+            | Youhua PT1500-H10 (2.5G) | youhua_pt1500_h10_2p5g |
+            | Youhua PT1500-H01 (2.5G) | youhua_pt1500_h01_2p5g |
+            | Youhua PT1570-H10-CU (2.5G) | youhua_pt1570_h10_cu_2p5g |
+            | Tianyi TYFZA1 (2.5G) | tianyi_tyfza1_2p5g |
+            | Tianyi TYFZA1 (4GE) | tianyi_tyfza1_4ge |
+            | Tianyi TYFZA1 (2.5G ASIC) | tianyi_tyfza1_2p5g_asic |
+            | Tianyi TYFZA1 (4GE ASIC) | tianyi_tyfza1_4ge_asic |
+            | Youhua PT1570-R10 (4GE) | youhua_pt1570_r10_4ge |
 
             - `*sysupgrade.itb` — 升级固件
             - `*recovery.itb` — 救砖/首次刷机固件（initramfs）
             - `sha256sums` — 校验文件
-            - `config-dev-pt1500-h10.config` — 极简版完整编译配置
+            - `config-dev-all-devices.config` — 极简版完整编译配置（8 设备）
           prerelease: false
           files: |
             artifacts/*.itb

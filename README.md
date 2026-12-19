@@ -8,7 +8,7 @@
 - **同步后自动构建**：Sync Upstream 合并推送后通过 workflow_dispatch API 自动触发固件构建（GITHUB_TOKEN 的 push 事件不会触发 workflow，需显式 dispatch），全链路无人值守
 - **自动构建发布**：构建成功直接发布以日期为版本号的 Release（YYMMDD 格式，如 `261216`）
 - **标准版（main）**：单次编译产出全部 8 个设备，集成网络增强包、猫点饭主题与家庭网络仪表盘
-- **极简版（dev）**：面向 Youhua PT1500-H10 的轻量固件，只保留 LuCI（简体中文）+ Argon 主题 + PON 管理页 + tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
+- **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题 + PON 管理页 + tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
 - **多层编译缓存**：main 保存 toolchain / host / ccache / Go 构建 / Go 模块缓存；dev 只读复用 main 的 toolchain / host / ccache，不重复占用仓库配额（详见 CI 工作流一节）
 
 ## 版本对比
@@ -16,11 +16,11 @@
 | 版本 | 分支 | 支持设备 | 默认主题 | 内置网络增强 | 发布形式 |
 |---|---|---|---|---|---|
 | **标准版** | `main` | 全部 8 个设备 | 猫点饭（保留 Argon 可切换） | smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard | `Release <日期>` |
-| **极简版** | `dev` | 仅 Youhua PT1500-H10 | Argon | 无（仅 PON 管理页 + tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
+| **极简版** | `dev` | 全部 8 个设备 | Argon | 无（仅 PON 管理页 + tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
 
 ## 支持设备
 
-标准版（main）支持以下 8 个设备；极简版（dev）仅构建第一行的 Youhua PT1500-H10（2.5G）。
+标准版（main）与极简版（dev）均支持以下 8 个设备；区别仅在包集（极简版不含内置网络增强与附加主题）。
 
 | 设备 | 变体 | 包集 |
 |---|---|---|
@@ -62,7 +62,7 @@
 前往 [Releases](https://github.com/yangyhua/rtl9617c-immortalwrt-ci/releases) 页面：
 
 - **`Release <日期>`（标准版，main 分支产出）**：构建成功即发布，版本号为构建日期（YYMMDD 格式），同一天内多次构建覆盖更新同一 Release；一次包含全部 8 个设备
-- **`Dev <日期>`（极简版，dev 分支产出）**：tag 为 `dev-<日期>`，与标准版 Release 完全隔离；仅包含 Youhua PT1500-H10 单设备的极简固件，资产文件名带 `-dev` 后缀，可与标准版同置于 Releases 页互不覆盖
+- **`Dev <日期>`（极简版，dev 分支产出）**：tag 为 `dev-<日期>`，与标准版 Release 完全隔离；包含全部 8 个设备的极简固件，资产文件名带 `-dev` 后缀，可与标准版同置于 Releases 页互不覆盖
 - **`v*` tag Release**：手动打 `v` 开头的 tag 可发布固定版本号，便于锁版回退
 
 固件文件名带日期编号：标准版为 `immortalwrt-<YYMMDD>-rtl9617c-generic-<设备>-<类型>.itb`，极简版为 `immortalwrt-<YYMMDD>-rtl9617c-generic-<设备>-<类型>-dev.itb`。
@@ -76,9 +76,9 @@
 
 极简版 Release（`Dev <日期>`）包含：
 
-- 仅 Youhua PT1500-H10 的 `*sysupgrade.itb` 与 `*recovery.itb`（文件名带 `-dev`）
+- 全部 8 个设备的 `*sysupgrade.itb` 与 `*recovery.itb`（文件名带 `-dev`）
 - `sha256sums` — SHA256 校验文件
-- `config-dev-pt1500-h10.config` — 极简版编译配置
+- `config-dev-all-devices.config` — 极简版编译配置（8 设备）
 
 > **极简版定位**：只保留能上网、能管理 PON、能抓包的最小 LuCI 环境（LuCI 简体中文 + Argon 主题 + `luci-app-rtl9617c-pon` + `tcpdump`），不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard 与猫点饭主题/仪表盘，也不含 Go 组件；适合偏好轻量稳定、只想当纯路由/PON 调试使用，或需要自行按需装包的用户。
 
@@ -203,7 +203,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 |---|---|---|
 | `Build Firmware Release` | main 推送 / `v*` tag / 手动 | 单 job 一次编译全部 8 个设备并发布 Release |
 | `Sync Upstream` | 每天北京时间 04:00 / 手动 | merge 上游 crysister master 到 main；工作流与自定义 feed 冲突自动按本仓库版本保留，其余冲突中止并报错；**合并推送成功后自动 dispatch Build Firmware Release** |
-| `Build Dev Firmware`（dev 分支） | 手动触发 / `v*` tag（push 不构建） | PT1500-H10 单设备极简版固件，发布 `Dev <日期>` |
+| `Build Dev Firmware`（dev 分支） | 手动触发 / `v*` tag（push 不构建） | 全部 8 设备极简版固件，发布 `Dev <日期>` |
 
 构建环境要点（`.github/workflows/release.yml`）：
 
@@ -226,9 +226,9 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 
 ## dev 分支（极简版固件）
 
-`dev` 分支产出 **极简版固件**：面向 Youhua PT1500-H10 单设备的轻量发布，与 main 标准版的差异：
+`dev` 分支产出 **极简版固件**：面向全部 8 个设备的轻量发布，与 main 标准版的差异：
 
-- **仅出 PT1500-H10 单设备**，包集精简：LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
+- **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
 - **pon-control 打数据面与调试补丁**（`.github/patches/pon-control-data-plane.patch`，基线跟随上游 feed pin）：修复 PLOAM 分配 Alloc-ID 兼容、孤儿 T-CONT 上行路径合成，并支持 MIB 调试导出——设 `uci set pon.pon.debug='1'` 并重启 PON 服务后，`pon-omcid` 会把完整 MIB 快照导出到 `/tmp/pon-mib-dump.txt` 供离线分析（默认关闭，零开销）。相关功能已提交上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)），合入后 dev 将同步移除补丁
 - 源码树与 main 保持同步；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
 - 缓存不单独保存：构建时只读复用 main 的 `ccache` / `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
