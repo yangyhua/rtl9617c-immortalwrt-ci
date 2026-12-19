@@ -1,16 +1,14 @@
 name: Sync Upstream
 
-# 每天自动同步上游 crysister/rtl9617c-immortalwrt master 到本仓库。
-# 合并推送 dev 后会自动触发 Build Firmware Release 工作流：
-# 完整编译并发布以日期（YYMMDD）为版本号的正式 Release。
-#
-# 本仓库自定义内容（上游没有或需覆盖）在合并冲突时自动处理：
-#   - .github/workflows/*  → 一律保留本仓库版本（含自定义包配置）
-#   - feeds.conf.default   → 直接采用上游版本（dev 无自定义 feed）
+# 手动把 main 的最新提交合并进 dev（极简版分支）。
+# 每日北京时间 04:00 的自动同步由默认分支 main 的 Sync Upstream 统一完成：
+# 它先把上游 crysister/rtl9617c-immortalwrt master 合入 main，再把 main 合入 dev。
+# GitHub schedule 只在默认分支生效，dev 分支里的 cron 不会运行，因此这里只保留手动触发。
+# 合并冲突自动处理：
+#   - .github/workflows/*  → 保留 dev 版本（极简包集 / 全 8 设备 / 只读 main 缓存）
+#   - feeds.conf.default   → 取上游基线（去掉 main 追加的 maofan/usque 行与说明注释）
 # 其余文件冲突 → 放弃合并并报错，等待手动处理。
 on:
-  schedule:
-    - cron: '0 20 * * *'  # UTC 20:00 = 北京时间每天早上 04:00
   workflow_dispatch:       # 手动触发
 
 permissions:
@@ -36,56 +34,57 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Add upstream remote
-        run: |
-          git remote add upstream https://github.com/crysister/rtl9617c-immortalwrt.git
-          git fetch upstream master
+      - name: Fetch main
+        run: git fetch origin main
 
-      - name: Check for new upstream commits
-        id: check
-        run: |
-          COUNT=$(git rev-list --count dev..upstream/master)
-          echo "upstream new commits: $COUNT"
-          if [ "$COUNT" -eq 0 ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            git log --oneline dev..upstream/master | head -20
-          fi
-
-      - name: Merge upstream (auto-resolve custom-file conflicts)
+      - name: Merge main into dev
         id: merge
-        if: steps.check.outputs.changed == 'true'
         run: |
-          if git merge --no-edit upstream/master; then
+          if git merge-base --is-ancestor origin/main dev; then
+            echo "dev already contains origin/main, nothing to sync"
+            echo "merged=noop" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          MERGE_RC=0
+          git merge --no-edit origin/main || MERGE_RC=$?
+          if [ "$MERGE_RC" -ne 0 ]; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U)
+            echo "conflicted files:"
+            echo "$CONFLICTS"
+            AUTO_RESOLVE=1
+            for f in $CONFLICTS; do
+              case "$f" in
+                # dev 专属工作流配置（极简包集 / 全 8 设备 / 只读 main 缓存）：保留 dev 版本
+                .github/workflows/*)
+                  git checkout --ours -- "$f" 2>/dev/null || true ;;
+                feeds.conf.default)
+                  : ;;  # 下面统一归一化为上游基线
+                *)
+                  AUTO_RESOLVE=0 ;;
+              esac
+            done
+            if [ "$AUTO_RESOLVE" != "1" ]; then
+              git merge --abort
+              echo "merged=conflict" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # dev 无自定义 feed：始终取 origin/main 的 feeds.conf.default 去掉 maofan/usque 追加块（与上游基线一致）。
+          # 注意 git 会把 feeds.conf.default 自动合并成功并悄悄带上 maofan/usque 行，因此必须无条件归一化。
+          git show origin/main:feeds.conf.default \
+            | grep -vE '^src-git (maofan|usque) |^#.*(猫点饭|MaoFan|usque)' > feeds.conf.default
+          git add feeds.conf.default
+          if [ "$MERGE_RC" -ne 0 ]; then
+            git add -A
+            git commit --no-edit
+            echo "merged=auto" >> "$GITHUB_OUTPUT"
+          else
+            if [ -n "$(git status --porcelain)" ]; then
+              git add -A
+              git commit --amend --no-edit
+            fi
             echo "merged=clean" >> "$GITHUB_OUTPUT"
-            exit 0
           fi
-          CONFLICTS=$(git diff --name-only --diff-filter=U)
-          echo "conflicted files:"
-          echo "$CONFLICTS"
-          AUTO_RESOLVE=1
-          for f in $CONFLICTS; do
-            case "$f" in
-              # 本仓库专属文件：保留自己的版本
-              .github/workflows/*)
-                git checkout --ours -- "$f" 2>/dev/null || true ;;
-              # feeds 配置：采用上游版本（dev 无自定义 feed）
-              feeds.conf.default)
-                git checkout --theirs -- "$f" 2>/dev/null || true ;;
-              # 其他文件冲突无法自动裁决
-              *)
-                AUTO_RESOLVE=0 ;;
-            esac
-          done
-          if [ "$AUTO_RESOLVE" != "1" ]; then
-            git merge --abort
-            echo "merged=conflict" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git add -A
-          git commit --no-edit
-          echo "merged=auto" >> "$GITHUB_OUTPUT"
 
       - name: Push synced dev
         if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
@@ -96,6 +95,6 @@ jobs:
       - name: Report merge conflicts
         if: steps.merge.outputs.merged == 'conflict'
         run: |
-          echo "::error::上游存在非自定义文件冲突，自动合并失败。请手动处理："
-          echo "::error::git remote add upstream https://github.com/crysister/rtl9617c-immortalwrt.git && git fetch upstream master && git merge upstream/master"
+          echo "::error::同步 main 到 dev 存在非自定义文件冲突，自动合并失败。请手动处理："
+          echo "::error::git fetch origin && git checkout dev && git merge origin/main"
           exit 1
