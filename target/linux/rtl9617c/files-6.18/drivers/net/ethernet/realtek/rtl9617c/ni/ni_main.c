@@ -973,6 +973,7 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		dev_err(dev, "ioremap ni failed: %ld\n", PTR_ERR(base));
 		return PTR_ERR(base);
 	}
+	ni->base = base;
 	ni->regs = devm_regmap_init_mmio(dev, base, &rtl_ni_regmap_config);
 	if (IS_ERR(ni->regs)) {
 		dev_err(dev, "regmap_init_mmio failed: %ld\n",

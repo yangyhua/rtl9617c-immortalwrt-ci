@@ -35,7 +35,8 @@
  * [28:15] of that word is filled in by ni_dma.c.
  */
 #define TX_HDR_HIGH			BIT(13)
-#define TX_HDR_LOW(port)		((16 << 9) | ((port) << 3) | BIT(29))
+#define TX_HDR_HIGH_DEEPQ		BIT(30)
+#define TX_HDR_LOW(lspid, port)		(((lspid) << 9) | ((port) << 3) | BIT(29))
 #define GLB_RESET_QXGMII		BIT(31)
 #define XGE_COM_TX_RESET		BIT(15)
 #define XGE_COM_RX_RESET		BIT(14)
@@ -462,15 +463,26 @@ static netdev_tx_t rtl_ni_start_xmit(struct sk_buff *skb, struct net_device *dev
 {
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	unsigned int egress = rtl_ni_is_ge(port->id) ? port->id : RTL_NI_PORT_P6;
+	bool use_deepq = READ_ONCE(rtl_ni_tx_deepq) &&
+			 port->ni->qm.lan_dq_bufs > 0 &&
+			 !(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP);
+	/*
+	 * L2FE_PP remaps DMA_LSO lspid 17 -> 9 and 16 -> 8. Matching lspid=9
+	 * and ldpid=egress in L2FE_ARB_PORT_DBUF sets dbuf_flag=1 so normal
+	 * CPU LAN TX enters L3QM LAN DeepQ, while PTP HW-timestamp frames
+	 * keep lspid=16 (-> 8) and bypass DeepQ directly to L2TM.
+	 */
+	unsigned int lspid = use_deepq ? 17U : 16U;
+	u32 hdr_high = use_deepq ? TX_HDR_HIGH_DEEPQ : TX_HDR_HIGH;
 	const struct rtl9617c_ni_frame frame = {
-		.header_high = TX_HDR_HIGH,
-		.header_low = TX_HDR_LOW(egress) | (skb->priority & 7U),
+		.header_high = hdr_high,
+		.header_low = TX_HDR_LOW(lspid, egress) | (skb->priority & 7U),
 	};
 
 	/*
-	 * GSO super-packets up to rtl_ni_tx_gso_max() (65500 B with tx_sg=1,
-	 * 16368 B single-descriptor linear TSO with tx_sg=0) are accepted; all
-	 * other frames stay under the 1558-byte single-frame ceiling.
+	 * GSO super-packets up to rtl_ni_tx_gso_max() (65500 B for both
+	 * single-descriptor linear TSO and multi-descriptor SG) are accepted;
+	 * all other frames stay under the 1558-byte single-frame ceiling.
 	 */
 	if (skb->len < ETH_HLEN ||
 	    skb->len > (skb_is_gso(skb) ? rtl_ni_tx_gso_max() :
@@ -647,12 +659,15 @@ static netdev_features_t rtl_ni_features_check(struct sk_buff *skb,
 					       struct net_device *dev,
 					       netdev_features_t features)
 {
+	unsigned int wire_len = skb->len +
+				(skb_vlan_tag_present(skb) ? VLAN_HLEN : 0);
+
 	if (skb_has_frag_list(skb))
 		features &= ~(NETIF_F_GSO_MASK | NETIF_F_SG);
-	if (skb_shinfo(skb)->nr_frags > MAX_SKB_FRAGS)
+	if (READ_ONCE(rtl_ni_tx_sg) && skb_shinfo(skb)->nr_frags > MAX_SKB_FRAGS)
 		features &= ~NETIF_F_GSO_MASK;
 	if (skb_is_gso(skb) &&
-	    (skb->encapsulation || skb->len > rtl_ni_tx_gso_max()))
+	    (skb->encapsulation || wire_len > rtl_ni_tx_gso_max()))
 		features &= ~NETIF_F_GSO_MASK;
 	return features;
 }
@@ -794,7 +809,7 @@ static void rtl_ni_port_destroy(struct rtl9617c_ni_port *port)
 /*
  * Advertise TX offloads from the module parameters in ni_dma.c (tx_csum,
  * tso, tso_v6, tx_sg, tx_multivp).  When tx_sg=0 (default), 4 per-CPU DMA VPs
- * {8,1,2,3} use single-descriptor linear TX (up to 16368 B for TSO) safely
+ * {8,1,2,3} use single-descriptor linear TX (up to 65500 B for TSO) safely
  * alongside WFO VP 9/10; when tx_sg=1, multi-descriptor SG (up to 65500 B) is
  * serialized onto ring 0 (VP 8) with the Taurus mod-8 split workaround.
  */
@@ -810,6 +825,11 @@ static unsigned int rtl_ni_tx_queue_count(void)
 	       RTL_NI_TX_RINGS : 1;
 }
 
+static unsigned int rtl_ni_tx_tso_max_segs(void)
+{
+	return READ_ONCE(rtl_ni_tx_sg) ? (MAX_SKB_FRAGS + 1) : GSO_MAX_SEGS;
+}
+
 static void rtl_ni_port_offload(struct net_device *dev)
 {
 	netdev_features_t active = rtl_ni_fix_features(dev,
@@ -821,8 +841,8 @@ static void rtl_ni_port_offload(struct net_device *dev)
 	dev->features |= active;
 	dev->vlan_features = (dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 			     active;
-	netif_set_tso_max_size(dev, rtl_ni_tx_gso_max());
-	netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
+	netif_set_tso_max_size(dev, rtl_ni_tx_gso_max() - VLAN_HLEN);
+	netif_set_tso_max_segs(dev, rtl_ni_tx_tso_max_segs());
 	netif_set_real_num_tx_queues(dev, txqs);
 }
 
@@ -830,6 +850,7 @@ void rtl_ni_ports_update_features(void)
 {
 	netdev_features_t wanted = rtl9617c_ni_tx_offload_features();
 	unsigned int gso_max = rtl_ni_tx_gso_max();
+	unsigned int tso_segs = rtl_ni_tx_tso_max_segs();
 	unsigned int txqs = rtl_ni_tx_queue_count();
 	struct rtl9617c_ni *ni = NULL;
 	struct net_device *dev;
@@ -840,11 +861,16 @@ void rtl_ni_ports_update_features(void)
 	rtnl_lock();
 	for_each_netdev(&init_net, dev) {
 		if (dev->netdev_ops == &rtl_ni_netdev_ops) {
+			unsigned int tso_max = gso_max - VLAN_HLEN;
+
 			if (!ni)
 				ni = ((struct rtl9617c_ni_port *)netdev_priv(dev))->ni;
 			netif_set_real_num_tx_queues(dev, txqs);
-			netif_set_tso_max_size(dev, gso_max);
-			netif_set_tso_max_segs(dev, MAX_SKB_FRAGS + 1);
+			netif_set_tso_max_size(dev, tso_max);
+			WRITE_ONCE(dev->gso_max_size, dev->tso_max_size);
+			WRITE_ONCE(dev->gso_ipv4_max_size, dev->tso_max_size);
+			netif_set_tso_max_segs(dev, tso_segs);
+			WRITE_ONCE(dev->gso_max_segs, dev->tso_max_segs);
 			dev->wanted_features =
 				(dev->wanted_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 				wanted;
@@ -877,6 +903,30 @@ void rtl_ni_ports_rss_apply(void)
 		mutex_lock(&ni->lock);
 		if (ni->qm.ready)
 			rtl_ni_qm_rss_apply(ni);
+		mutex_unlock(&ni->lock);
+	}
+	rtnl_unlock();
+}
+
+void rtl_ni_ports_deepq_apply(void)
+{
+	struct rtl9617c_ni *ni = NULL;
+	struct net_device *dev;
+
+	if (system_state < SYSTEM_RUNNING)
+		return;
+
+	rtnl_lock();
+	for_each_netdev(&init_net, dev) {
+		if (dev->netdev_ops == &rtl_ni_netdev_ops) {
+			ni = ((struct rtl9617c_ni_port *)netdev_priv(dev))->ni;
+			break;
+		}
+	}
+	if (ni) {
+		mutex_lock(&ni->lock);
+		if (ni->qm.ready)
+			rtl_ni_qm_tx_deepq_apply(ni, READ_ONCE(rtl_ni_tx_deepq));
 		mutex_unlock(&ni->lock);
 	}
 	rtnl_unlock();

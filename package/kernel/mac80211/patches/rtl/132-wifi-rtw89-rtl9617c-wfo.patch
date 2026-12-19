@@ -133,6 +133,41 @@
  	rtw89_hci_flush_queues(rtwdev, BIT(rtwdev->hw->queues) - 1, true);
  	rtw89_mac_flush_txq(rtwdev, BIT(rtwdev->hw->queues) - 1, true);
  	rtw89_hci_stop(rtwdev);
+@@ -6793,24 +6831,32 @@
+ 	rtw89_ap_led_restore(rtwdev, true);
+ }
+ 
+-u8 rtw89_acquire_mac_id(struct rtw89_dev *rtwdev)
++u8 rtw89_acquire_mac_id_from(struct rtw89_dev *rtwdev, unsigned int start)
+ {
+ 	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	u8 mac_id_num;
+ 	u8 mac_id;
+ 
+ 	if (rtwdev->support_mlo)
+ 		mac_id_num = chip->support_macid_num / chip->support_link_num;
+ 	else
+ 		mac_id_num = chip->support_macid_num;
+ 
+-	mac_id = find_first_zero_bit(rtwdev->mac_id_map, mac_id_num);
++	if (start >= mac_id_num)
++		return RTW89_MAX_MAC_ID_NUM;
++
++	mac_id = find_next_zero_bit(rtwdev->mac_id_map, mac_id_num, start);
+ 	if (mac_id == mac_id_num)
+ 		return RTW89_MAX_MAC_ID_NUM;
+ 
+ 	set_bit(mac_id, rtwdev->mac_id_map);
+ 	return mac_id;
+ }
++
++u8 rtw89_acquire_mac_id(struct rtw89_dev *rtwdev)
++{
++	return rtw89_acquire_mac_id_from(rtwdev, 0);
++}
+ 
+ void rtw89_release_mac_id(struct rtw89_dev *rtwdev, u8 mac_id)
+ {
 @@ -7605,8 +7643,12 @@
  
  	hw->wiphy->sar_capa = &rtw89_sar_capa;
@@ -191,6 +226,14 @@
  int rtw89_h2c_tx(struct rtw89_dev *rtwdev,
  		 struct sk_buff *skb, bool fwdl);
  void rtw89_core_tx_kick_off(struct rtw89_dev *rtwdev, u8 qsel);
+@@ -8238,6 +8243,7 @@
+ 					   u32 bus_data_size,
+ 					   const struct rtw89_driver_info *info);
+ void rtw89_free_ieee80211_hw(struct rtw89_dev *rtwdev);
++u8 rtw89_acquire_mac_id_from(struct rtw89_dev *rtwdev, unsigned int start);
+ u8 rtw89_acquire_mac_id(struct rtw89_dev *rtwdev);
+ void rtw89_release_mac_id(struct rtw89_dev *rtwdev, u8 mac_id);
+ void rtw89_init_vif(struct rtw89_dev *rtwdev, struct rtw89_vif *rtwvif,
 --- a/drivers/net/wireless/realtek/rtw89/mac80211.c	2026-11-30 19:20:57.797285732 +0800
 +++ b/drivers/net/wireless/realtek/rtw89/mac80211.c	2026-11-30 19:26:58.388125022 +0800
 @@ -2,6 +2,10 @@
@@ -230,7 +273,19 @@
  	ieee80211_schedule_txq(hw, txq);
  	queue_work(rtwdev->txq_wq, &rtwdev->txq_work);
  }
-@@ -240,6 +247,8 @@
+@@ -186,7 +195,10 @@
+ 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER |
+ 				     IEEE80211_VIF_SUPPORTS_CQM_RSSI;
+ 
+-	mac_id = rtw89_acquire_mac_id(rtwdev);
++	mac_id = rtw89_acquire_mac_id_from(rtwdev,
++					   rtwdev->wfo &&
++					   vif->type == NL80211_IFTYPE_STATION ?
++					   1 : 0);
+ 	if (mac_id == RTW89_MAX_MAC_ID_NUM)
+ 		return -ENOSPC;
+ 
+@@ -240,6 +252,8 @@
  	rtwdev->pure_monitor_mode_vif = vif->type == NL80211_IFTYPE_MONITOR ?
  					rtwvif : NULL;
  	rtw89_recalc_lps(rtwdev);
@@ -239,7 +294,7 @@
  	return 0;
  
  unset_link:
-@@ -287,6 +296,7 @@
+@@ -287,6 +301,7 @@
  	rtw89_core_recalc_txpwr(rtwdev);
  	rtw89_recalc_lps(rtwdev);
  	rtw89_enter_ips_by_hwflags(rtwdev);
@@ -247,7 +302,7 @@
  }
  
  static int rtw89_ops_change_interface(struct ieee80211_hw *hw,
-@@ -438,6 +446,7 @@
+@@ -438,6 +453,7 @@
  	      FIELD_PREP(FW_EDCA_PARAM_CWMIN_MSK, ecw_min) |
  	      FIELD_PREP(FW_EDCA_PARAM_AIFS_MSK, aifs);
  	rtw89_fw_h2c_set_edca(rtwdev, rtwvif_link, ac_to_fw_idx[ac], val);
@@ -255,6 +310,15 @@
  }
  
  #define R_MUEDCA_ACS_PARAM(acs) {R_AX_MUEDCA_ ## acs ## _PARAM_0, \
+@@ -504,7 +520,7 @@
+ 		/* for station mode, assign the mac_id from itself */
+ 		macid = rtw89_vif_get_main_macid(rtwvif);
+ 	} else {
+-		macid = rtw89_acquire_mac_id(rtwdev);
++		macid = rtw89_acquire_mac_id_from(rtwdev, rtwdev->wfo ? 1 : 0);
+ 		if (macid == RTW89_MAX_MAC_ID_NUM)
+ 			return -ENOSPC;
+ 
 @@ -932,8 +941,9 @@
  	}
  

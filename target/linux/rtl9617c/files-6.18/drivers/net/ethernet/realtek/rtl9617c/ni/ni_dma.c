@@ -182,6 +182,78 @@ module_param_cb(tx_multivp, &rtl_ni_offload_param_ops, &rtl_ni_tx_multivp, 0644)
 MODULE_PARM_DESC(tx_multivp,
 		 "Use 4 per-CPU DMA LSO virtual ports {8,1,2,3} for TX (default 1)");
 
+/*
+ * Taurus DSU ACE coherency split between L3QM RX and DMA_LSO TX:
+ * - L3QM RX (ace_rx, default 1) uses its dedicated AXIM2 master and is proven
+ *   bit-exact and deadlock-free alongside WFO PE0/PE1, saving ~14% RX softirq.
+ * - DMA_LSO TX (ace_tx, default 0) shares the DMA_LSO engine and AXI path with
+ *   WFO PE0 uplink VPs 9/10 (non-ACE Pattern 0); skipping DC CVAC on CPU VPs
+ *   (ACE Pattern 1) triggers a silent 4-core hard lockup (<1s on 5G upload),
+ *   even with tx_multivp=0 or minimal DMA_AXI_CONFIG outtrans. With 64 KiB TSO
+ *   amortization, explicit TX dma_sync_single_for_device() keeps full 2.5G
+ *   line rate safely.
+ */
+bool rtl_ni_ace_rx = true;
+module_param_named(ace_rx, rtl_ni_ace_rx, bool, 0644);
+MODULE_PARM_DESC(ace_rx,
+		 "Skip CPU cache sync on Taurus DSU ACE L3QM RX rings (default 1)");
+
+bool rtl_ni_ace_tx;
+module_param_named(ace_tx, rtl_ni_ace_tx, bool, 0644);
+MODULE_PARM_DESC(ace_tx,
+		 "Skip CPU cache sync on Taurus DSU ACE DMA_LSO TX rings (default 0; unsafe with WFO)");
+
+static int rtl_ni_ace_coherent_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	bool en = false;
+	struct kernel_param tmp = { .arg = &en };
+	int ret = param_set_bool(val, &tmp);
+
+	if (!ret) {
+		WRITE_ONCE(rtl_ni_ace_rx, en);
+		WRITE_ONCE(rtl_ni_ace_tx, en);
+	}
+	return ret;
+}
+
+static int rtl_ni_ace_coherent_get(char *buffer,
+				   const struct kernel_param *kp)
+{
+	bool both = READ_ONCE(rtl_ni_ace_rx) && READ_ONCE(rtl_ni_ace_tx);
+	struct kernel_param tmp = { .arg = &both };
+
+	return param_get_bool(buffer, &tmp);
+}
+
+static const struct kernel_param_ops rtl_ni_ace_coherent_ops = {
+	.set = rtl_ni_ace_coherent_set,
+	.get = rtl_ni_ace_coherent_get,
+};
+module_param_cb(ace_coherent, &rtl_ni_ace_coherent_ops, NULL, 0644);
+MODULE_PARM_DESC(ace_coherent,
+		 "Legacy toggle setting both ace_rx and ace_tx (default ace_rx=1, ace_tx=0)");
+
+static int rtl_ni_tx_deepq_param_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		rtl_ni_ports_deepq_apply();
+	return ret;
+}
+
+static const struct kernel_param_ops rtl_ni_tx_deepq_param_ops = {
+	.set = rtl_ni_tx_deepq_param_set,
+	.get = param_get_bool,
+};
+
+bool rtl_ni_tx_deepq = true;
+module_param_cb(tx_deepq, &rtl_ni_tx_deepq_param_ops, &rtl_ni_tx_deepq, 0644);
+MODULE_PARM_DESC(tx_deepq,
+		 "Route CPU LAN TX through L3QM LAN DeepQ (default 1)");
+
 /* BEGIN rtl-ni-tx-hdr (tests/tx-dma-layout.py extracts this region verbatim) */
 
 #define RTL_NI_ETH_HLEN			14
@@ -1314,7 +1386,7 @@ int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 	bool allow_sg = !frame->raw_payload && !prefix &&
 			skb->len >= DMA_MIN_FRAME && READ_ONCE(rtl_ni_tx_sg);
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-			       (gso ? RTL_NI_TX_GSO_MAX :
+			       (gso ? rtl_ni_tx_gso_max() :
 				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	unsigned int len;
 
@@ -1378,7 +1450,7 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		       ((((ring->head + 1) & 7U) == 7U) &&
 			skb->ip_summed != CHECKSUM_PARTIAL && !gso));
 	unsigned int max_len = allow_sg ? RTL_NI_TX_GSO_MAX_SG :
-			       (gso ? RTL_NI_TX_GSO_MAX :
+			       (gso ? rtl_ni_tx_gso_max() :
 				(RTL_NI_DMA_BUF_SIZE - RTL_NI_DMA_HDR_LEN));
 	struct rtl_ni_tx_hdr hdr;
 	unsigned int len, total_len;
@@ -1445,7 +1517,11 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 		memset(buf, 0, RTL_NI_DMA_HDR_LEN);
 	if (unlikely(prefix))
 		memcpy(buf + RTL_NI_DMA_HDR_LEN, frame->prefix, prefix);
-	skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix, skb->len);
+	if (!skb_is_nonlinear(skb))
+		memcpy(buf + RTL_NI_DMA_HDR_LEN + prefix, skb->data, skb->len);
+	else
+		skb_copy_bits(skb, 0, buf + RTL_NI_DMA_HDR_LEN + prefix,
+			      skb->len);
 	if (unlikely(len > prefix + skb->len))
 		memset(buf + RTL_NI_DMA_HDR_LEN + prefix + skb->len, 0,
 		       len - prefix - skb->len);
@@ -1455,8 +1531,9 @@ int rtl_ni_dma_ring_xmit(struct rtl_ni_dma *dma, struct rtl_ni_dma_ring *ring,
 	hdr.lso_para0 = lso_para0;
 	rtl_ni_tx_hdr_write(buf, &hdr, hdr_layout_oem);
 
-	dma_sync_single_for_device(dma->dev, buf_dma, total_len,
-				   DMA_TO_DEVICE);
+	if (likely(!READ_ONCE(rtl_ni_ace_tx)) || frame->oam)
+		dma_sync_single_for_device(dma->dev, buf_dma, total_len,
+					   DMA_TO_DEVICE);
 
 	ring->slots[ring->head].skb = NULL;
 	ring->slots[ring->head].map_type = use_tso ? RTL_NI_TX_MAP_TSO :
