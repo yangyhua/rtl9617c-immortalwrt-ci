@@ -212,22 +212,25 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
   （wfo / pe-offload 固件的 Makefile 优先选用带版本号工具，避免新版 lld 布局差异导致链接失败）
 - rustup + `aarch64-unknown-linux-musl` target（pon-omcid、openwrt-fttr、usque）；
   rust host 编译将 `llvm.download-ci-llvm` 关闭为源码编译（rust-lang ci-artifacts 对锁定版本 404）
-- **动态内容寻址缓存（v3：随内容更新、随用随编译）**（GitHub Actions 单仓库缓存配额 10GB）：
+- **动态内容寻址缓存（v4：随内容更新、随用随编译、滚动最新快照）**（GitHub Actions 单仓库缓存配额 10GB）：
   | 缓存 | 内容 | key 策略 |
   |---|---|---|
-  | `toolchain` | GCC/binutils 交叉工具链（`staging_dir/toolchain-*`、`build_dir/toolchain-*`） | 动态 key `toolchain-rtl9617c-v3-<tc_fp>`，`tc_fp = sha256(FW_FP + toolchain/** 内容)`：内容不变精确命中直接跳过；变化则精确 miss → 清掉 toolchain 层冷编并保存新 key |
-  | `host` | 宿主工具（`staging_dir/host`、`hostpkg`、`build_dir/host`） | 动态 key `host-rtl9617c-v3-<host_fp>`，`host_fp = sha256(FW_FP + tools/** 内容)`：`tools/*` 变化 → 新 key 落新快照；还原旧前缀快照后 OpenWrt 按 `.prepared<PKG_FILES_MD5>` 哈希只重编变化的包，其余包刷新构建戳后跳过 |
-  | `fwprobe` | 框架指纹探针（`.ci-meta/fw_fp`，记录上次成功构建的 FW_FP） | `fwprobe-rtl9617c-v3-<fw_fp>`：与当前不一致即判定构建框架变化 → 清掉 host + toolchain 冷编 |
-  | `ccache` | C/C++ 编译中间产物（`.ccache`；需 `CONFIG_DEVEL=y` 保留 `CONFIG_CCACHE=y`，`CCACHE_COMPILERCHECK='%compiler% -v'`） | 按 ISO 周轮换 `ccache-rtl9617c-<YYYY-Www>`，同周精确命中不重复上传、跨周落一份最新快照 |
-  | `gobuild` | Go 构建缓存（`tmp/go-build`） | 按 ISO 周轮换 `gobuild-rtl9617c-<YYYY-Www>` |
-  | `gomod` | Go 模块下载缓存（`dl/go-mod-cache`） | 按 ISO 周轮换 `gomod-rtl9617c-<YYYY-Www>` |
-  - **动态更新、不再手动升 key**：`FW_FP` 覆盖 `rules.mk`、`config/Config-build.in` 与 host/toolchain 相关 `include/*.mk`（autotools/cmake/host-build/toolchain-build/download/unpack/quilt/depends/hardening/meson/rust-host-build/subdir/verbose/prereq 等）；指纹一变自动换新 key、自动保存新快照
-  - **分层失效（随用随编译）**：框架变 → host + toolchain 冷编；仅 `toolchain/` 变 → 仅 toolchain 冷编；仅 `tools/` 变 → 保留旧 host 缓存按包级哈希增量重编变化包；全未变 → 零上传，tools/toolchain/host 整段跳过
-  - **旧快照清理**：动态 key 每次内容变化产生一份新快照，`Prune old dynamic cache entries` 调 GitHub REST API 对每个前缀只保留最新 2 份，其余删除；旧周/旧条目仍由 7 天未访问过期兜底
-  - 已移除 `pkgbuild`（包/内核 build_dir + 编译戳，每次提交变化且达 4~6GB）：随提交新增副本会顶爆 10GB 配额引发缓存抖动，而收益只覆盖 target 增量部分
-  - **源码时间戳统一 + 构建戳刷新**：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树每个文件的 mtime 改为由文件内容 md5 派生的确定时间（2000~2002，恒早于缓存戳；内容不变则跨运行/跨分支时间一致，内容一改时间必变从而只重编该包；跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过。框架指纹 `.ci-meta/fw_fp` 仅在编译成功后写入，失败不会提前落盘新指纹
-  - 首次切换 v3（或指纹变化）会冷编一次 host + toolchain，之后同内容零重编
-- **dev 只读复用 main 缓存**：dev 用同一套指纹计算得到与 main 相同的动态 key，以 `actions/cache/restore@v5` 精确/前缀还原 `ccache`、`toolchain`、`host`（只读不写，不保存 dev 副本，省配额）；不读取 `pkgbuild` 与 Go 缓存（dev 无 Go 包）
+  | `toolchain` | GCC/binutils 交叉工具链（`staging_dir/toolchain-*`、`build_dir/toolchain-*`） | 动态 key `toolchain-rtl9617c-v4-<tc_fp>`，`tc_fp = sha256(FW_FP + toolchain/** 内容)`：内容不变精确命中直接跳过；变化则精确 miss → 清掉 toolchain 层冷编并保存新 key |
+  | `host` | 宿主工具（`staging_dir/host`、`staging_dir/hostpkg`、`build_dir/host`、`build_dir/hostpkg`） | 动态 key `host-rtl9617c-v4-<host_fp>`，`host_fp = sha256(FW_FP + tools/** 内容)`：`tools/*` 变化 → 新 key 落新快照；还原旧前缀快照后 OpenWrt 按 `.prepared<PKG_FILES_MD5>` 哈希只重编变化的包，其余包刷新构建戳后跳过（v4 补上 `build_dir/hostpkg` 并刷新其戳，消除实测每次重编 ~18 个 hostpkg 包的开销） |
+  | `fwprobe` | 框架指纹探针（`.ci-meta/fw_fp`，记录上次成功构建的 FW_FP） | `fwprobe-rtl9617c-v4-<fw_fp>`：与当前不一致即判定构建框架变化 → 清掉 host + toolchain 冷编 |
+  | `ccache` | C/C++ 编译中间产物（`.ccache`；需 `CONFIG_DEVEL=y` 保留 `CONFIG_CCACHE=y`，`CCACHE_COMPILERCHECK='%compiler% -v'`） | 滚动快照 `ccache-rtl9617c-v4-<run_id>`：恢复最新 v4 快照，成功后始终保存本轮新快照 |
+  | `gobuild` | Go 构建缓存（`tmp/go-build`） | 滚动快照 `gobuild-rtl9617c-v4-<run_id>` |
+  | `gomod` | Go 模块下载缓存（`dl/go-mod-cache`） | 滚动快照 `gomod-rtl9617c-v4-<run_id>` |
+  - **仅 main 写缓存**：restore 对所有 ref 只读；save 仅在 `refs/heads/main` 且编译成功后执行（`actions/cache/restore@v5` + `actions/cache/save@v5` 分离），tag/手动构建不写副本、不占配额
+  - **动态更新、不再手动升 key**：`FW_FP` 覆盖顶层 `Makefile`、`rules.mk`、全部 `include/**`（`*.mk`、site、shell.sh 等）、`scripts/config/**`、`config/Config-{build,devel,kernel}.in`、`scripts/config.{guess,sub,rpath}`、`scripts/timestamp.pl`；指纹一变自动换新 key、自动保存新快照
+  - **滚动快照（ccache/Go）**：编译产物每次构建都会演进，key 带 `run_id` 保证必为未命中 → 成功后无条件上传最新快照，`Prune old cache entries` 只保留最新 1 份（本轮保存失败时跳过不删上一份），避免“周 key 精确命中后不保存”导致缓存冻结
+  - **分层失效（随用随编译）**：框架变 → host + toolchain 冷编；仅 `toolchain/` 变 → 仅 toolchain 冷编；仅 `tools/` 变 → 保留旧 host 缓存按包级哈希增量重编变化包；全未变 → tools/toolchain/host 整段跳过
+  - **旧快照清理**：`Prune old cache entries` 调 GitHub REST API：静态层（toolchain/host/fwprobe）保留最新 2 份，滚动层（ccache/gobuild/gomod）保留最新 1 份，同时删除所有历史 sha / v1~v3 旧 key；旧条目仍由 7 天未访问过期兜底
+  - `Cache size diagnostics` 步骤在编译成功后打印 `.ccache`、`tmp/go-build`、`dl`、`bin`、`build_dir/*`、`staging_dir/*` 与 target 层各目录的 `du -sh`（仅日志），用于下一轮决定 target/内核层缓存取舍
+  - 暂不缓存整体 `pkgbuild`（旧方案实测压缩后 16.1GB，远超 10GB 配额）：需按 `du` 实测结果做有上限的分层（如 staging + 内核/mac80211 构建树）
+  - **源码时间戳统一 + 构建戳刷新**：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树每个文件的 mtime 改为由文件内容 md5 派生的确定时间（2000~2002，恒早于缓存戳；内容不变则跨运行/跨分支时间一致，内容一改时间必变从而只重编该包；跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过。框架指纹 `.ci-meta/fw_fp` 仅在 main 编译成功后写入，失败不会提前落盘新指纹
+  - 首次切换 v4（或指纹变化）会冷编一次 host + toolchain，之后同内容零重编
+- **dev 只读复用 main 缓存**：dev 用同一套指纹计算得到与 main 相同的动态 key，以 `actions/cache/restore@v5` 精确/前缀还原 `ccache`（滚动快照最新 v4 一份）、`toolchain`、`host`（只读不写，不保存 dev 副本，省配额）；不读取 `pkgbuild` 与 Go 缓存（dev 无 Go 包）
 - 编译失败自动上传 `buildlogs` artifact 供排查
 
 ## dev 分支（极简版固件）
@@ -237,7 +240,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 - **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
 - **pon-control 打数据面与调试补丁**（`.github/patches/pon-control-data-plane.patch`，基线跟随上游 feed pin）：修复 PLOAM 分配 Alloc-ID 兼容、孤儿 T-CONT 上行路径合成，并支持 MIB 调试导出——设 `uci set pon.pon.debug='1'` 并重启 PON 服务后，`pon-omcid` 会把完整 MIB 快照导出到 `/tmp/pon-mib-dump.txt` 供离线分析（默认关闭，零开销）。相关功能已提交上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)），合入后 dev 将同步移除补丁
 - 源码树与 main 保持同步（每日 04:00 的 `Sync Upstream` 在 main 合完上游后自动把 main 合并进 dev；也可在 dev 分支手动触发 `Sync Upstream` 立即合并 main）；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
-- 缓存不单独保存：构建时只读复用 main 的 `ccache` / `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
+- 缓存不单独保存：构建时只读复用 main 的 `ccache`（最新滚动快照）/ `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
 - 每日 04:00 上游同步先合入 main，待 main 正式构建成功后由 `Dev Build After Main` 自动触发 dev 构建（`commit_note=sync-upstream`，此时 main 的最新缓存已保存，dev 只读还原命中率最高）；也支持手动触发或 `v*` tag（普通 push 只同步代码不编译），Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证
 
 ## 本地构建

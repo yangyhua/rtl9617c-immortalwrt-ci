@@ -192,10 +192,10 @@ jobs:
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|pon|tcpdump)" .config | head -30
 
-      # ===== 动态缓存（v3：内容指纹寻址 + 随用随编译，dev 只读复用 main）=====
+      # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照，dev 只读复用 main）=====
       # dev 与 main 的 tools/toolchain/include/rules 树一致（仅 feeds 下 PON 补丁不同，不参与指纹）
-      # → 相同指纹 → 相同动态 key，直接精确命中 main 缓存。全部用 actions/cache/restore@v5 只读不写。
-      # ccache 沿用 main 的周轮换 key 前缀还原；host/toolchain 命中/回退与失效规则与 main 相同。
+      # → 相同指纹 → 相同动态 key，直接精确命中 main 缓存。全部用 actions/cache/restore@v5 只读不写；
+      # ccache 与 main 的滚动快照前缀 ccache-rtl9617c-v4- 对齐，始终还原最新一份。
       - name: Compute cache fingerprints
         id: fp
         run: |
@@ -218,32 +218,23 @@ jobs:
                       if os.path.isfile(p) and not os.path.islink(p):
                           add_file(h, p.replace(os.sep, '/'))
 
-          # FW_FP: 决定 host tools / toolchain 编译方式与默认参数、且不在 tools/** 或 toolchain/** 里的构建框架
+          # FW_FP: 构建框架（v4 补齐 v3 遗漏项，改为整树哈希 include/** 与 scripts/config、
+          # 顶层 Makefile 与全部 config/Config-*.in、config.guess/sub/rpath、timestamp.pl）
           FW_FILES = [
-              'rules.mk',
-              'config/Config-build.in',
-              'include/autotools.mk', 'include/cmake.mk', 'include/depends.mk',
-              'include/download.mk', 'include/hardening.mk', 'include/host-build.mk',
-              'include/meson.mk', 'include/prereq.mk', 'include/prereq-build.mk',
-              'include/quilt.mk', 'include/rust-host-build.mk', 'include/shell.sh',
-              'include/subdir.mk', 'include/toolchain-build.mk', 'include/unpack.mk',
-              'include/verbose.mk',
+              'Makefile', 'rules.mk',
+              'config/Config-build.in', 'config/Config-devel.in', 'config/Config-kernel.in',
+              'scripts/config.guess', 'scripts/config.sub', 'scripts/config.rpath',
+              'scripts/timestamp.pl',
           ]
+          FW_TREES = ['include', 'scripts/config']
           h = hashlib.sha256()
           for rel in FW_FILES:
               if os.path.isfile(rel):
                   add_file(h, rel)
+          for top in FW_TREES:
+              if os.path.isdir(top):
+                  add_tree(h, top)
           fw_fp = h.hexdigest()[:24]
-
-          # PKG_FP: 影响 package/feed 里 host 包（staging_dir/hostpkg）编译方式的包框架
-          PKG_FILES = [
-              'include/package.mk', 'include/package-defaults.mk', 'include/package-dumpinfo.mk',
-          ]
-          h = hashlib.sha256()
-          for rel in PKG_FILES:
-              if os.path.isfile(rel):
-                  add_file(h, rel)
-          pkg_fp = h.hexdigest()[:24]
 
           h = hashlib.sha256(); add_tree(h, 'tools')
           tools_fp = h.hexdigest()[:24]
@@ -251,7 +242,7 @@ jobs:
           h = hashlib.sha256(); add_tree(h, 'toolchain')
           tc_fp = h.hexdigest()[:24]
 
-          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}\n{pkg_fp}'.encode()).hexdigest()[:24]
+          host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
           tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
 
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -266,9 +257,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .ci-meta
-          key: fwprobe-rtl9617c-v3-${{ steps.fp.outputs.fw_fp }}
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
           restore-keys: |
-            fwprobe-rtl9617c-v3-
+            fwprobe-rtl9617c-v4-
 
       - name: Check framework fingerprint
         id: fwcheck
@@ -287,12 +278,13 @@ jobs:
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env，
       # 因此缓存路径必须是 .ccache（相对 GITHUB_WORKSPACE=TOPDIR），与 make 实际写入目录一致。
       - name: Restore ccache (main)
+        id: ccache_cache
         uses: actions/cache/restore@v5
         with:
           path: .ccache
-          key: ccache-rtl9617c-${{ github.sha }}
+          key: ccache-rtl9617c-v4-dev-${{ github.run_id }}
           restore-keys: |
-            ccache-rtl9617c-
+            ccache-rtl9617c-v4-
 
       # 工具链缓存与选包/源码补丁无关（同 target 同一套 toolchain），用相同动态 key 精确命中 main 的。
       - name: Restore toolchain (main)
@@ -302,11 +294,11 @@ jobs:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-v3-${{ steps.fp.outputs.tc_fp }}
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
           restore-keys: |
-            toolchain-rtl9617c-v3-
+            toolchain-rtl9617c-v4-
 
-      # host 工具（cmake/LLVM/rust host 等编译产物）同样与选包无关，复用 main 的。
+      # host 工具（cmake/LLVM/rust host 等编译产物 + hostpkg 包）同样与选包无关，复用 main 的。
       - name: Restore host tools (main)
         id: host_cache
         uses: actions/cache/restore@v5
@@ -315,9 +307,10 @@ jobs:
             staging_dir/host
             staging_dir/hostpkg
             build_dir/host
-          key: host-rtl9617c-v3-${{ steps.fp.outputs.host_fp }}
+            build_dir/hostpkg
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
           restore-keys: |
-            host-rtl9617c-v3-
+            host-rtl9617c-v4-
 
       # 分层失效判定同 main（cache-hit 仅精确命中为 'true'）：
       # - 框架变 → 清掉还原出的旧 host/toolchain 冷编（dev 不保存缓存，只影响本次耗时）；
@@ -367,11 +360,11 @@ jobs:
             echo "  installed stamps: $n files"
           }
           echo "=== refresh restored build stamps: prepared -> configured -> built -> installed ==="
-          touch_named '.prepared*' build_dir/host build_dir/toolchain-*
+          touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
-          touch_named '.configured' build_dir/host build_dir/toolchain-*
+          touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
-          touch_named '.built' build_dir/host build_dir/toolchain-*
+          touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
           touch_stamp_dirs
 
