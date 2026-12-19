@@ -297,26 +297,15 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('dev-{0}', steps.stamp.outputs.stamp) }}
           name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Dev {0}', steps.stamp.outputs.stamp) }}
           body: |
-            ## dev 测试固件（PT1500-H10专用）
-            dev 分支为 PON 数据面测试固件：精简包（无 PassWall/DNS 三件套/usque），含 pon-control 数据面补丁。
-            文件名带 **-dev** 后缀，与 main 全量版共存互不覆盖。格式：
-            `immortalwrt-<日期YYMMDD>-rtl9617c-generic-<设备>-<类型>-dev.itb`
-
-            | 设备 | 文件名中的设备标识 |
-            |---|---|
-            | Youhua PT1500-H10 (2.5G) | youhua_pt1500_h10_2p5g |
-            | Youhua PT1500-H01 (2.5G) | youhua_pt1500_h01_2p5g |
-            | Youhua PT1570-H10-CU (2.5G) | youhua_pt1570_h10_cu_2p5g |
-            | Tianyi TYFZA1 (2.5G) | tianyi_tyfza1_2p5g |
-            | Tianyi TYFZA1 (4GE) | tianyi_tyfza1_4ge |
-            | Tianyi TYFZA1 (2.5G ASIC) | tianyi_tyfza1_2p5g_asic |
-            | Tianyi TYFZA1 (4GE ASIC) | tianyi_tyfza1_4ge_asic |
-            | Youhua PT1570-R10 (4GE) | youhua_pt1570_r10_4ge |
+            ## dev 极简版固件（PT1500-H10 专用）
+            dev 分支发布 **极简版固件**：仅保留能上网、能管理 PON、能抓包的最小 LuCI 环境——LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘。含 pon-control 数据面与 MIB 调试补丁。
+            文件名带 **-dev** 后缀，仅支持 Youhua PT1500-H10 (2.5G)（设备标识 `youhua_pt1500_h10_2p5g`），与 main 标准版共存互不覆盖。格式：
+            `immortalwrt-<日期YYMMDD>-rtl9617c-generic-youhua_pt1500_h10_2p5g-<类型>-dev.itb`
 
             - `*sysupgrade.itb` — 升级固件
             - `*recovery.itb` — 救砖/首次刷机固件（initramfs）
             - `sha256sums` — 校验文件
-            - `config-*.config` — 对应设备的完整编译配置
+            - `config-dev-pt1500-h10.config` — 极简版完整编译配置
           prerelease: false
           files: |
             artifacts/*.itb
