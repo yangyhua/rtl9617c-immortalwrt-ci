@@ -8,11 +8,15 @@ name: Sync Upstream
 #   - .github/workflows/*  → 保留 dev 版本（极简包集 / 全 8 设备 / 只读 main 缓存）
 #   - feeds.conf.default   → 取上游基线（去掉 main 追加的 maofan/usque 行与说明注释）
 # 其余文件冲突 → 放弃合并并报错，等待手动处理。
+# 合并推送 dev 成功后会自动 dispatch 触发 Build Dev Firmware（极简版构建）。
+# 注：每日 04:00 的自动路径（main 分支 Sync Upstream）不立即触发 dev 构建，
+#     而是等 main 的 Build Firmware Release 成功结束后由 main 分支的 Dev Build After Main 触发。
 on:
   workflow_dispatch:       # 手动触发
 
 permissions:
   contents: write
+  actions: write   # workflow_dispatch 必须（缺此权限会 403 Resource not accessible by integration）
 
 concurrency:
   group: sync-upstream
@@ -91,6 +95,28 @@ jobs:
         run: |
           git push origin dev
           echo "synced: ${{ steps.merge.outputs.merged }}"
+
+      - name: Trigger dev firmware build
+        # GITHUB_TOKEN 的 push 不会触发其他 workflow，必须显式 workflow_dispatch 触发极简版构建
+        if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
+        run: |
+          sleep 10
+          for i in 1 2 3 4; do
+            HTTP_CODE=$(curl -sS --max-time 30 -o /tmp/dispatch_dev.log -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/release.yml/dispatches" \
+              -d '{"ref":"dev","inputs":{"commit_note":"sync-upstream","upload_release":"true"}}') || HTTP_CODE=000
+            echo "dev build dispatch attempt $i http_code=$HTTP_CODE"
+            [ "$HTTP_CODE" = "204" ] && exit 0
+            echo "--- response body ---"
+            cat /tmp/dispatch_dev.log 2>/dev/null || true
+            echo ""
+            sleep 20
+          done
+          echo "::error::dev 构建触发失败（已重试 4 次），请手动在 Actions 页面 Run workflow (dev)"
+          exit 1
 
       - name: Report merge conflicts
         if: steps.merge.outputs.merged == 'conflict'

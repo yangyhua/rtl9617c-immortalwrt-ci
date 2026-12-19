@@ -5,7 +5,7 @@
 本仓库 fork 自 [crysister/rtl9617c-immortalwrt](https://github.com/crysister/rtl9617c-immortalwrt)（基于 ImmortalWrt / Linux 6.18 的 RTL9617C target），在此基础上提供：
 
 - **每日自动同步上游**：每天北京时间 04:00 自动 merge 上游 crysister master 到 main，随后把 main 合并进 dev，两个分支保持代码最新且源码树一致
-- **同步后自动构建**：Sync Upstream 合并推送 main 后通过 workflow_dispatch API 自动触发标准版固件构建（GITHUB_TOKEN 的 push 事件不会触发 workflow，需显式 dispatch），全链路无人值守；dev 只同步代码不自动编译
+- **同步后自动构建**：Sync Upstream 合并推送 main 后通过 workflow_dispatch API 自动触发标准版固件构建，同时把 main 合并推送 dev；**待 main 正式构建成功后，`Dev Build After Main` 自动 dispatch 极简版固件构建**（等 main 保存完最新缓存再编 dev，ccache 命中率更高），两分支全链路无人值守
 - **自动构建发布**：构建成功直接发布以日期为版本号的 Release（YYMMDD 格式，如 `261216`）
 - **标准版（main）**：单次编译产出全部 8 个设备，集成网络增强包、猫点饭主题与家庭网络仪表盘
 - **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题 + PON 管理页 + tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
@@ -202,8 +202,9 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 | 工作流 | 触发 | 作用 |
 |---|---|---|
 | `Build Firmware Release` | main 推送 / `v*` tag / 手动 | 单 job 一次编译全部 8 个设备并发布 Release |
-| `Sync Upstream` | 每天北京时间 04:00 / 手动 | 先把上游 crysister master 合入 main（工作流与自定义 feed 冲突自动按本仓库版本保留，其余冲突中止并报错），**推送成功后自动 dispatch Build Firmware Release**；随后把 main 合并进 dev（保留 dev 的极简工作流、feed 取上游基线，其余冲突中止并报错），仅推送 dev 不触发编译 |
-| `Build Dev Firmware`（dev 分支） | 手动触发 / `v*` tag（push 不构建） | 全部 8 设备极简版固件，发布 `Dev <日期>` |
+| `Sync Upstream` | 每天北京时间 04:00 / 手动 | 先把上游 crysister master 合入 main（工作流与自定义 feed 冲突自动按本仓库版本保留，其余冲突中止并报错），**推送成功后自动 dispatch Build Firmware Release**；随后把 main 合并进 dev（保留 dev 的极简工作流、feed 取上游基线，其余冲突中止并报错）并推送，dev 构建由下一步接续触发 |
+| `Dev Build After Main` | `Build Firmware Release` 成功结束后（`workflow_run`） | 自动 dispatch `Build Dev Firmware`（ref=dev，`commit_note=sync-upstream`）；等 main 构建保存最新 ccache/toolchain/host 缓存后再编译极简版，上游新改动的对象也能命中 |
+| `Build Dev Firmware`（dev 分支） | 手动触发 / `v*` tag / main 构建成功后自动 dispatch（普通 push 不构建） | 全部 8 设备极简版固件，发布 `Dev <日期>` |
 
 构建环境要点（`.github/workflows/release.yml`）：
 
@@ -232,7 +233,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 - **pon-control 打数据面与调试补丁**（`.github/patches/pon-control-data-plane.patch`，基线跟随上游 feed pin）：修复 PLOAM 分配 Alloc-ID 兼容、孤儿 T-CONT 上行路径合成，并支持 MIB 调试导出——设 `uci set pon.pon.debug='1'` 并重启 PON 服务后，`pon-omcid` 会把完整 MIB 快照导出到 `/tmp/pon-mib-dump.txt` 供离线分析（默认关闭，零开销）。相关功能已提交上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)），合入后 dev 将同步移除补丁
 - 源码树与 main 保持同步（每日 04:00 的 `Sync Upstream` 在 main 合完上游后自动把 main 合并进 dev；也可在 dev 分支手动触发 `Sync Upstream` 立即合并 main）；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
 - 缓存不单独保存：构建时只读复用 main 的 `ccache` / `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
-- 仅手动触发或 `v*` tag（push 只同步代码不编译），Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证
+- 每日 04:00 上游同步先合入 main，待 main 正式构建成功后由 `Dev Build After Main` 自动触发 dev 构建（`commit_note=sync-upstream`，此时 main 的最新缓存已保存，dev 只读还原命中率最高）；也支持手动触发或 `v*` tag（普通 push 只同步代码不编译），Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证
 
 ## 本地构建
 
