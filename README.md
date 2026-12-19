@@ -222,6 +222,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
   | `gomod` | Go 模块下载缓存（`dl/go-mod-cache`） | 按 ISO 周轮换 `gomod-rtl9617c-<YYYY-Www>` |
   - 已移除 `pkgbuild`（包/内核 build_dir + 编译戳，每次提交变化且达 4~6GB）：随提交新增副本会顶爆 10GB 配额引发缓存抖动，而收益只覆盖 target 增量部分
   - 旧周/旧前缀条目由 7 天未访问过期与配额 LRU 自动淘汰
+  - **源码时间戳统一 + 构建戳刷新**（让 toolchain/host 缓存真正跳过编译）：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树 mtime 统一固定为 2000-01-01（跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过
 - **dev 只读复用 main 缓存**：dev 使用 `actions/cache/restore@v5` 从 main 前缀还原 `ccache`、`toolchain`、`host`（只读不写，不保存 dev 副本，省配额）；不读取 `pkgbuild`（dev 源码树与 main 不同且带 PON 补丁，跨树增量可能漏编补丁包）和 Go 缓存（dev 无 Go 包）
 - 编译失败自动上传 `buildlogs` artifact 供排查
 

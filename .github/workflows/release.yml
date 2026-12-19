@@ -115,6 +115,21 @@ jobs:
           # 默认主题：luci-theme-argon 自带 uci-defaults（30_luci-theme-argon），首次刷机自动把
           # luci.main.mediaurlbase 设为 /luci-static/argon，无需额外脚本
 
+      # 统一源码时间戳（关键提速项）：GitHub Checkout 每次给文件打当次构建时间，而 OpenWrt 的
+      # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
+      # 文件的 路径+mtime 哈希（include/depends.mk find_md5，AUTOREBUILD 默认开启）：mtime 每次
+      # 不同 → 哈希不同 → 找不到还原缓存里的 .prepared 戳 → prepare 规则 rm -rf build_dir
+      # 全量重编；timestamp.pl 也会因源码比缓存戳新而判定要重编。把工作树统一固定到
+      # 2000-01-01（跳过 .git 与构建产物目录）：同内容跨运行/跨分支哈希一致、且恒早于缓存里的
+      # 构建戳，toolchain/host 缓存才能真正命中跳过编译（target 每次全量编译不受影响）。
+      - name: Normalize source timestamps
+        run: |
+          find . \
+            \( -name .git -o -path ./build_dir -o -path ./staging_dir -o -path ./bin \
+               -o -path ./tmp -o -path ./dl -o -path ./.ccache -o -path ./logs \) -prune \
+            -o -exec touch -h -d '2000-01-01 00:00:00 UTC' {} +
+          echo "source mtimes normalized to 2000-01-01"
+
       - name: Generate per-device config
         run: |
           cat > .config <<EOF
@@ -188,6 +203,43 @@ jobs:
           key: host-rtl9617c-${{ github.sha }}
           restore-keys: |
             host-rtl9617c-
+
+      # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
+      # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
+      # 比源码与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，make 直接跳过
+      # tools/toolchain/host 编译（配合上一步源码时间统一，缓存才真正生效）。
+      - name: Refresh restored build stamps
+        run: |
+          set -euo pipefail
+          touch_named() {
+            local name="$1"; shift
+            local dirs=() d
+            for d in "$@"; do [ -d "$d" ] && dirs+=("$d"); done
+            if [ "${#dirs[@]}" -eq 0 ]; then echo "  $name: (no dirs)"; return 0; fi
+            local n=0 f
+            while IFS= read -r -d '' f; do touch "$f"; n=$((n + 1)); done \
+              < <(find "${dirs[@]}" -maxdepth 4 -type f -name "$name" -print0 2>/dev/null)
+            echo "  $name: $n files"
+          }
+          touch_stamp_dirs() {
+            local dirs=() d
+            for d in staging_dir/host/stamp staging_dir/hostpkg/stamp staging_dir/toolchain-*/stamp; do
+              [ -d "$d" ] && dirs+=("$d")
+            done
+            if [ "${#dirs[@]}" -eq 0 ]; then echo "  installed stamps: (no dirs)"; return 0; fi
+            local n=0 f
+            while IFS= read -r -d '' f; do touch "$f"; n=$((n + 1)); done \
+              < <(find "${dirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null)
+            echo "  installed stamps: $n files"
+          }
+          echo "=== refresh restored build stamps: prepared -> configured -> built -> installed ==="
+          touch_named '.prepared*' build_dir/host build_dir/toolchain-*
+          sleep 1
+          touch_named '.configured' build_dir/host build_dir/toolchain-*
+          sleep 1
+          touch_named '.built' build_dir/host build_dir/toolchain-*
+          sleep 1
+          touch_stamp_dirs
 
       # 未复用 main 的另外几类缓存（有意跳过）：
       # - pkgbuild（build_dir/staging_dir/target/bin）：dev 源码树落后 main 若干上游同步且打了
