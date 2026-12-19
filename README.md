@@ -215,14 +215,14 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 - **多层增量缓存**（GitHub Actions 单仓库缓存配额 10GB）：
   | 缓存 | 内容 | key 策略 |
   |---|---|---|
-  | `toolchain` | GCC/binutils 交叉工具链（`staging_dir/toolchain-*`、`build_dir/toolchain-*`） | 固定 key `toolchain-rtl9617c-v1`，工具链/feed 大版本升级时手动升 `v2` 刷新 |
-  | `host` | 宿主工具（`staging_dir/host`、`hostpkg`、`build_dir/host`） | 固定 key `host-rtl9617c-v1` |
+  | `toolchain` | GCC/binutils 交叉工具链（`staging_dir/toolchain-*`、`build_dir/toolchain-*`） | 固定 key `toolchain-rtl9617c-v2`（v1→v2：改用内容 md5 派生源码 mtime，旧 v1 缓存戳为旧哈希命名不再匹配），工具链/feed 大版本升级时手动升 `v3` 刷新 |
+  | `host` | 宿主工具（`staging_dir/host`、`hostpkg`、`build_dir/host`） | 固定 key `host-rtl9617c-v2`（同上） |
   | `ccache` | C/C++ 编译中间产物（`.ccache`；需 `CONFIG_DEVEL=y` 保留 `CONFIG_CCACHE=y`，`CCACHE_COMPILERCHECK='%compiler% -v'`） | 按 ISO 周轮换 `ccache-rtl9617c-<YYYY-Www>`，同周精确命中不重复上传、跨周落一份最新快照 |
   | `gobuild` | Go 构建缓存（`tmp/go-build`） | 按 ISO 周轮换 `gobuild-rtl9617c-<YYYY-Www>` |
   | `gomod` | Go 模块下载缓存（`dl/go-mod-cache`） | 按 ISO 周轮换 `gomod-rtl9617c-<YYYY-Www>` |
   - 已移除 `pkgbuild`（包/内核 build_dir + 编译戳，每次提交变化且达 4~6GB）：随提交新增副本会顶爆 10GB 配额引发缓存抖动，而收益只覆盖 target 增量部分
   - 旧周/旧前缀条目由 7 天未访问过期与配额 LRU 自动淘汰
-  - **源码时间戳统一 + 构建戳刷新**（让 toolchain/host 缓存真正跳过编译）：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树 mtime 统一固定为 2000-01-01（跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过
+  - **源码时间戳统一 + 构建戳刷新**（让 toolchain/host 缓存真正跳过编译）：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树每个文件的 mtime 改为由文件内容 md5 派生的确定时间（2000~2002，恒早于缓存戳；内容不变则跨运行/跨分支时间一致，内容一改时间必变从而只重编该包；跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过
 - **dev 只读复用 main 缓存**：dev 使用 `actions/cache/restore@v5` 从 main 前缀还原 `ccache`、`toolchain`、`host`（只读不写，不保存 dev 副本，省配额）；不读取 `pkgbuild`（dev 源码树与 main 不同且带 PON 补丁，跨树增量可能漏编补丁包）和 Go 缓存（dev 无 Go 包）
 - 编译失败自动上传 `buildlogs` artifact 供排查
 

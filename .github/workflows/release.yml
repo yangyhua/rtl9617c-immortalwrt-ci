@@ -119,16 +119,42 @@ jobs:
       # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
       # 文件的 路径+mtime 哈希（include/depends.mk find_md5，AUTOREBUILD 默认开启）：mtime 每次
       # 不同 → 哈希不同 → 找不到还原缓存里的 .prepared 戳 → prepare 规则 rm -rf build_dir
-      # 全量重编；timestamp.pl 也会因源码比缓存戳新而判定要重编。把工作树统一固定到
-      # 2000-01-01（跳过 .git 与构建产物目录）：同内容跨运行/跨分支哈希一致、且恒早于缓存里的
-      # 构建戳，toolchain/host 缓存才能真正命中跳过编译（target 每次全量编译不受影响）。
+      # 全量重编；timestamp.pl 也比对源码 mtime，源码比缓存戳新同样触发重编。
+      # 把工作树每个文件的 mtime 改成由【文件内容 md5】派生的确定时间（2000~2002，恒早于任何
+      # 缓存构建戳），跳过 .git 与构建产物目录：
+      #   - 内容不变 → 跨运行/跨分支 mtime 完全一致 → .prepared 哈希一致、戳可命中跳过编译
+      #   - 内容一旦变化（每日上游同步等）→ mtime 必变 → 哈希变 → 只重编该包，不会漏编旧缓存
       - name: Normalize source timestamps
         run: |
-          find . \
-            \( -name .git -o -path ./build_dir -o -path ./staging_dir -o -path ./bin \
-               -o -path ./tmp -o -path ./dl -o -path ./.ccache -o -path ./logs \) -prune \
-            -o -exec touch -h -d '2000-01-01 00:00:00 UTC' {} +
-          echo "source mtimes normalized to 2000-01-01"
+          python3 - <<'PY'
+          import hashlib, os, stat, time
+
+          BASE = 946684800          # 2000-01-01 00:00:00 UTC
+          SPAN = 3 * 365 * 86400    # mtime 落在 2000..2002，恒早于任何缓存构建戳
+          SKIP_TOP = {'.git', 'build_dir', 'staging_dir', 'bin', 'tmp', 'dl', '.ccache', 'logs'}
+          root = os.getcwd()
+          t0, n = time.time(), 0
+          for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+              dirnames[:] = [d for d in dirnames
+                             if d != '.git' and not (dirpath == root and d in SKIP_TOP)]
+              for name in filenames:
+                  p = os.path.join(dirpath, name)
+                  try:
+                      if not stat.S_ISREG(os.lstat(p).st_mode):
+                          continue
+                      h = hashlib.md5()
+                      with open(p, 'rb') as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b''):
+                              h.update(chunk)
+                      d = h.digest()
+                      ns = ((BASE + int.from_bytes(d[:4], 'big') % SPAN) * 1000000000
+                            + int.from_bytes(d[4:8], 'big') % 1000000000)
+                      os.utime(p, ns=(ns, ns))
+                      n += 1
+                  except OSError:
+                      continue
+          print(f"normalized {n} source files: mtime = content-md5 derived (2000-2002) in {time.time() - t0:.1f}s")
+          PY
 
       - name: Generate per-device config
         run: |
