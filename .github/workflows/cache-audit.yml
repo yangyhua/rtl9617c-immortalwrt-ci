@@ -1,0 +1,44 @@
+name: Cache Audit
+
+# dev 分支的缓存检查（不编译固件，约 1 分钟），与 main 的 Cache Audit 同名并共用脚本：
+# 从 release.yml 抽出同一份 .config heredoc → make defconfig →
+# 断言 CONFIG_DEVEL / CONFIG_CCACHE 在 defconfig 后仍保留，且 rules.mk 真的把 ccache 包进编译器，
+# 再做 ccache 功能自测（1 miss + 1 hit，0 errors）。
+# 脚本：.github/scripts/verify_ccache_config.sh（与 main 相同）；仅在 dev 分支生效：
+# push 改动 release.yml / 本文件 / 脚本自动触发，也可在 Actions 页手动 Run workflow。
+on:
+  push:
+    branches: [dev]
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/cache-audit.yml
+      - .github/scripts/verify_ccache_config.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOARD: rtl9617c
+  SUBTARGET: generic
+
+jobs:
+  ccache-config:
+    name: ccache-config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install minimal deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential ccache gawk gettext libncurses-dev unzip zlib1g-dev libssl-dev perl python3 file rsync wget
+
+      - name: Verify ccache config
+        run: bash .github/scripts/verify_ccache_config.sh
