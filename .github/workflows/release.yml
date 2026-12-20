@@ -406,10 +406,21 @@ jobs:
             echo "==> fingerprints match cached layers; changed tool packages will rebuild individually"
           fi
 
+      # 必须先把 dl/ 全部下载完，再刷新构建戳：include/download.mk 给
+      # $(HOST_STAMP_PREPARED)/$(STAMP_PREPARED) 挂了 $(DL_DIR)/$(FILE) 前置依赖，若下载晚于
+      # 戳刷新，所有带源码包的 .prepared 都会被判过期（rm -rf build_dir 全量重编），工具链
+      # 缓存命中也形同虚设。下载完成后刷新，戳严格新于 dl 文件与归一化源码（2000~2002）。
+      - name: Download sources
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
-      # （prepared → configured → built → installed，每层 sleep 1 保证严格递增），确保 stamp
-      # 比源码与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，make 直接跳过
-      # tools/toolchain/host 编译（配合上一步源码时间统一，缓存才真正生效）。
+      # （prepared → configured → built → installed → meta，每层 sleep 1 保证严格递增），确保
+      # stamp 比归一化源码、dl 文件与下层 stamp 都新：缓存解包即便 mtime 有并列/丢失也不会误判，
+      # make 直接跳过 tools/toolchain/host 编译（配合上一步源码时间统一，缓存才真正生效）。
+      # meta 戳（.tools_compile* / .toolchain_compile）单独按依赖顺序最后刷新，保证
+      # timestamp.pl -n 对 toolchain 源码与 .gcc_final_installed 的检查稳定通过，不会误入
+      # toolchain/compile。
       - name: Refresh restored build stamps
         run: |
           set -euo pipefail
@@ -429,12 +440,40 @@ jobs:
               [ -d "$d" ] && dirs+=("$d")
             done
             if [ "${#dirs[@]}" -eq 0 ]; then echo "  installed stamps: (no dirs)"; return 0; fi
-            local n=0 f
-            while IFS= read -r -d '' f; do touch "$f"; n=$((n + 1)); done \
-              < <(find "${dirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null)
+            local n=0 f base
+            while IFS= read -r -d '' f; do
+              base="$(basename "$f")"
+              # meta 戳最后单独按依赖顺序刷新，不能混在这批 find 里（顺序随目录项哈希变化）
+              case "$base" in
+                .tools_compile*|.toolchain_compile|.toolchain_check) continue ;;
+              esac
+              touch "$f"; n=$((n + 1))
+            done < <(find "${dirs[@]}" -maxdepth 1 -type f -print0 2>/dev/null)
             echo "  installed stamps: $n files"
           }
-          echo "=== refresh restored build stamps: prepared -> configured -> built -> installed ==="
+          touch_meta_stamps() {
+            local d f n=0
+            # tools_compile 先于 toolchain_compile；toolchain_compile 必须晚于它的所有前置
+            # （含 .gcc_final_installed 与 toolchain/ 源码），否则 timestamp.pl -n 会判过期并递归
+            # toolchain/compile（随后 .prepared 因 dl 依赖全量重编整条工具链）。
+            for d in staging_dir/host/stamp staging_dir/hostpkg/stamp; do
+              [ -d "$d" ] || continue
+              for f in "$d"/.tools_compile*; do
+                [ -f "$f" ] || continue
+                touch "$f"; n=$((n + 1))
+              done
+            done
+            if [ "$n" -gt 0 ]; then sleep 1; fi
+            for d in staging_dir/toolchain-*/stamp; do
+              [ -d "$d" ] || continue
+              for f in "$d"/.toolchain_compile "$d"/.toolchain_check; do
+                [ -f "$f" ] || continue
+                touch "$f"; n=$((n + 1))
+              done
+            done
+            echo "  meta stamps: $n files"
+          }
+          echo "=== refresh restored build stamps: prepared -> configured -> built -> installed -> meta ==="
           touch_named '.prepared*' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
           touch_named '.configured' build_dir/host build_dir/hostpkg build_dir/toolchain-*
@@ -442,16 +481,14 @@ jobs:
           touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-*
           sleep 1
           touch_stamp_dirs
+          sleep 1
+          touch_meta_stamps
 
       # 未复用 main 的另外几类缓存（有意跳过）：
       # - pkgbuild（build_dir/staging_dir/target/bin）：dev 源码树落后 main 若干上游同步且打了
       #   PON 补丁，OpenWrt 增量按编译戳/时间戳判断，跨树复用可能漏编（补丁包会被跳过）；
       #   而 dev 的 target+packages 编译只占约 3 分钟，收益小、正确性风险大，不采用。
       # - gomod/gobuild：main 为 DNS 三件套/PassWall/usque 等 Go 包准备；dev 精简配置已无 Go 包，用不上。
-
-      - name: Download sources
-        run: |
-          make download -j$(nproc) || make download -j1 V=s
 
       - name: Compile firmware
         id: compile
