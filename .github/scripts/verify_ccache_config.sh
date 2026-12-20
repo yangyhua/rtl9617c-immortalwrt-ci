@@ -16,8 +16,14 @@ assert m, "release.yml 中未找到 .config heredoc"
 lines = m.group(1).splitlines()
 # YAML run 块内每行缩进 10 空格，执行时由 shell 去掉；这里等价还原
 body = "\n".join(l[10:] if l.startswith(" " * 10) else l for l in lines)
+# 优先用 job/workflow env；缺失时回退读取 release.yml 顶层 env（单一事实来源，避免分支漏配）
 for k in ("BOARD", "SUBTARGET"):
-    body = body.replace("${%s}" % k, os.environ[k])
+    v = os.environ.get(k)
+    if not v:
+        mm = re.search(r'^  %s:\s*[\'"]?([A-Za-z0-9_.-]+)' % k, wf, re.M)
+        assert mm, "缺少 %s：请在工作流 env 或 release.yml 顶层 env 中定义" % k
+        v = mm.group(1)
+    body = body.replace("${%s}" % k, v)
 pathlib.Path('.config').write_text(body + "\n", encoding='utf-8')
 print("---- .config 输入 ----")
 print(body)
@@ -64,7 +70,8 @@ python3 - <<'PY'
 import pathlib, re
 
 text = pathlib.Path('/tmp/ccache-stats.txt').read_text(encoding='utf-8', errors='replace')
-pat = re.compile(r'^\s*(Hits|Misses|Cacheable calls|Errors)\s*[:=]\s*([\d,]+)(?:\s*/\s*([\d,]+))?', re.M)
+# 空白仅限行内（[ \t]），数字允许千分位但拒绝畸形逗号（如 "1," 或 ",1"）
+pat = re.compile(r'^[ \t]*(Hits|Misses|Cacheable calls|Errors)[ \t]*[:=][ \t]*([0-9]+(?:,[0-9]{3})*)(?:[ \t]*/[ \t]*([0-9]+(?:,[0-9]{3})*))?', re.M)
 rows = {}
 for name, val, denom in pat.findall(text):
     conv = lambda s: int(s.replace(',', '')) if s else None
