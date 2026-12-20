@@ -93,105 +93,10 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Update and install feeds
-        run: |
-          ./scripts/feeds update -a
-          # dev 精简版：不装 mosdns/v2ray-geodata/golang 等重编译组件（仅 PON 测试用途）
-          # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
-          # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
-          # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
-          # 立即显式报错前移失败点，而不是 sed 静默无效、1 小时后才在 rust 编译处挂掉
-          RUST_MK=feeds/packages/lang/rust/Makefile
-          if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
-            sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$RUST_MK"
-          elif grep -q 'llvm\.download-ci-llvm=false' "$RUST_MK"; then
-            echo "rust download-ci-llvm 已是 false，无需修补"
-          else
-            echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
-          fi
-          # pon-control 数据面补丁：PLOAM 分配 Alloc-ID 兼容 + 孤儿 T-CONT 上行路径合成 + MIB 调试导出
-          ( cd feeds/rtl9617c/rtl9617c-pon-control && git apply "$GITHUB_WORKSPACE/.github/patches/pon-control-data-plane.patch" )
-          ./scripts/feeds install -a
-          # 默认主题：luci-theme-argon 自带 uci-defaults（30_luci-theme-argon），首次刷机自动把
-          # luci.main.mediaurlbase 设为 /luci-static/argon，无需额外脚本
-
-      # 统一源码时间戳（关键提速项）：GitHub Checkout 每次给文件打当次构建时间，而 OpenWrt 的
-      # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
-      # 文件的 路径+mtime 哈希（include/depends.mk find_md5，AUTOREBUILD 默认开启）：mtime 每次
-      # 不同 → 哈希不同 → 找不到还原缓存里的 .prepared 戳 → prepare 规则 rm -rf build_dir
-      # 全量重编；timestamp.pl 也比对源码 mtime，源码比缓存戳新同样触发重编。
-      # 把工作树每个文件的 mtime 改成由【文件内容 md5】派生的确定时间（2000~2002，恒早于任何
-      # 缓存构建戳），跳过 .git 与构建产物目录：
-      #   - 内容不变 → 跨运行/跨分支 mtime 完全一致 → .prepared 哈希一致、戳可命中跳过编译
-      #   - 内容一旦变化（每日上游同步等）→ mtime 必变 → 哈希变 → 只重编该包，不会漏编旧缓存
-      - name: Normalize source timestamps
-        run: |
-          python3 - <<'PY'
-          import hashlib, os, stat, time
-
-          BASE = 946684800          # 2000-01-01 00:00:00 UTC
-          SPAN = 3 * 365 * 86400    # mtime 落在 2000..2002，恒早于任何缓存构建戳
-          SKIP_TOP = {'.git', 'build_dir', 'staging_dir', 'bin', 'tmp', 'dl', '.ccache', 'logs'}
-          root = os.getcwd()
-          t0, n = time.time(), 0
-          for dirpath, dirnames, filenames in os.walk(root, topdown=True):
-              dirnames[:] = [d for d in dirnames
-                             if d != '.git' and not (dirpath == root and d in SKIP_TOP)]
-              for name in filenames:
-                  p = os.path.join(dirpath, name)
-                  try:
-                      if not stat.S_ISREG(os.lstat(p).st_mode):
-                          continue
-                      h = hashlib.md5()
-                      with open(p, 'rb') as f:
-                          for chunk in iter(lambda: f.read(1 << 20), b''):
-                              h.update(chunk)
-                      d = h.digest()
-                      ns = ((BASE + int.from_bytes(d[:4], 'big') % SPAN) * 1000000000
-                            + int.from_bytes(d[4:8], 'big') % 1000000000)
-                      os.utime(p, ns=(ns, ns))
-                      n += 1
-                  except OSError:
-                      continue
-          print(f"normalized {n} source files: mtime = content-md5 derived (2000-2002) in {time.time() - t0:.1f}s")
-          PY
-
-      - name: Generate per-device config
-        run: |
-          cat > .config <<EOF
-          CONFIG_TARGET_${BOARD}=y
-          CONFIG_TARGET_${BOARD}_${SUBTARGET}=y
-          # 多设备模式：TARGET_MULTI_PROFILE 在 "Target Profile" choice 中与单设备互斥；
-          # 选中后设备用 Target Devices 菜单下的 TARGET_DEVICE_* 符号多选（target-metadata.pl）
-          CONFIG_TARGET_MULTI_PROFILE=y
-          # 全部 8 个设备 profile（与标准版相同的多设备出包，单次 make 同时产出；包集为极简版）
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h10_2p5g=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h01_2p5g=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_h10_cu_2p5g=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g_asic=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge_asic=y
-          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_r10_4ge=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_PACKAGE_luci=y
-          # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 argon）
-          # 的 luci-i18n-*-zh-hans 自动默认选中（luci.mk DEFAULT:=LUCI_LANG_*)
-          CONFIG_LUCI_LANG_zh_Hans=y
-          # 默认主题 Argon（自带 uci-defaults 首次刷机设为默认；含 argon-config）
-          CONFIG_PACKAGE_luci-theme-argon=y
-          # RTL9617C PON 管理界面 + tcpdump
-          CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
-          CONFIG_PACKAGE_tcpdump=y
-          # dev 精简版：只保留基础界面 + PON + tcpdump，不装 DNS 三件套/PassWall/usque/WireGuard
-          # （Go 重编译大户已移除；main 分支保留全量包）
-          # ccache 的 Kconfig 入口是 `config CCACHE ... if DEVEL`，不先开 DEVEL 会被 defconfig 静默丢弃
-          CONFIG_DEVEL=y
-          CONFIG_CCACHE=y
-          EOF
-          make defconfig
-          grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|pon|tcpdump)" .config | head -30
-
+      # 注意：指纹必须在 Update and install feeds / make defconfig 之前计算。
+      # make defconfig 会在源码树内编译 scripts/config/conf 及 *.o（scripts/config 整树参与
+      # FW_FP 哈希），若在 defconfig 之后计算，dev 的 fw_fp 会因构建产物污染而与 main 不一致
+      # （实测 62722dcc… vs main a1d4f36a…），导致 restore 的 main 缓存被判定 fw_changed 后清空。
       # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照，dev 只读复用 main）=====
       # dev 与 main 的 tools/toolchain/include/rules 树一致（仅 feeds 下 PON 补丁不同，不参与指纹）
       # → 相同指纹 → 相同动态 key，直接精确命中 main 缓存。全部用 actions/cache/restore@v5 只读不写；
@@ -300,6 +205,105 @@ jobs:
               f.write(f'static_cfg_lines={static_cfg_lines}\n')
           print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp} static_cfg={static_cfg_fp} lines={static_cfg_lines} suffix={static_suffix or '-'}")
           PY
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          # dev 精简版：不装 mosdns/v2ray-geodata/golang 等重编译组件（仅 PON 测试用途）
+          # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
+          # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
+          # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
+          # 立即显式报错前移失败点，而不是 sed 静默无效、1 小时后才在 rust 编译处挂掉
+          RUST_MK=feeds/packages/lang/rust/Makefile
+          if grep -q 'llvm\.download-ci-llvm=true' "$RUST_MK"; then
+            sed -i 's/llvm\.download-ci-llvm=true/llvm.download-ci-llvm=false/g' "$RUST_MK"
+          elif grep -q 'llvm\.download-ci-llvm=false' "$RUST_MK"; then
+            echo "rust download-ci-llvm 已是 false，无需修补"
+          else
+            echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
+          fi
+          # pon-control 数据面补丁：PLOAM 分配 Alloc-ID 兼容 + 孤儿 T-CONT 上行路径合成 + MIB 调试导出
+          ( cd feeds/rtl9617c/rtl9617c-pon-control && git apply "$GITHUB_WORKSPACE/.github/patches/pon-control-data-plane.patch" )
+          ./scripts/feeds install -a
+          # 默认主题：luci-theme-argon 自带 uci-defaults（30_luci-theme-argon），首次刷机自动把
+          # luci.main.mediaurlbase 设为 /luci-static/argon，无需额外脚本
+
+      # 统一源码时间戳（关键提速项）：GitHub Checkout 每次给文件打当次构建时间，而 OpenWrt 的
+      # HOST_STAMP_PREPARED 文件名 = .prepared<PKG_FILES_MD5>_<conf>，PKG_FILES_MD5 是包目录下
+      # 文件的 路径+mtime 哈希（include/depends.mk find_md5，AUTOREBUILD 默认开启）：mtime 每次
+      # 不同 → 哈希不同 → 找不到还原缓存里的 .prepared 戳 → prepare 规则 rm -rf build_dir
+      # 全量重编；timestamp.pl 也比对源码 mtime，源码比缓存戳新同样触发重编。
+      # 把工作树每个文件的 mtime 改成由【文件内容 md5】派生的确定时间（2000~2002，恒早于任何
+      # 缓存构建戳），跳过 .git 与构建产物目录：
+      #   - 内容不变 → 跨运行/跨分支 mtime 完全一致 → .prepared 哈希一致、戳可命中跳过编译
+      #   - 内容一旦变化（每日上游同步等）→ mtime 必变 → 哈希变 → 只重编该包，不会漏编旧缓存
+      - name: Normalize source timestamps
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, stat, time
+
+          BASE = 946684800          # 2000-01-01 00:00:00 UTC
+          SPAN = 3 * 365 * 86400    # mtime 落在 2000..2002，恒早于任何缓存构建戳
+          SKIP_TOP = {'.git', 'build_dir', 'staging_dir', 'bin', 'tmp', 'dl', '.ccache', 'logs'}
+          root = os.getcwd()
+          t0, n = time.time(), 0
+          for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+              dirnames[:] = [d for d in dirnames
+                             if d != '.git' and not (dirpath == root and d in SKIP_TOP)]
+              for name in filenames:
+                  p = os.path.join(dirpath, name)
+                  try:
+                      if not stat.S_ISREG(os.lstat(p).st_mode):
+                          continue
+                      h = hashlib.md5()
+                      with open(p, 'rb') as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b''):
+                              h.update(chunk)
+                      d = h.digest()
+                      ns = ((BASE + int.from_bytes(d[:4], 'big') % SPAN) * 1000000000
+                            + int.from_bytes(d[4:8], 'big') % 1000000000)
+                      os.utime(p, ns=(ns, ns))
+                      n += 1
+                  except OSError:
+                      continue
+          print(f"normalized {n} source files: mtime = content-md5 derived (2000-2002) in {time.time() - t0:.1f}s")
+          PY
+
+      - name: Generate per-device config
+        run: |
+          cat > .config <<EOF
+          CONFIG_TARGET_${BOARD}=y
+          CONFIG_TARGET_${BOARD}_${SUBTARGET}=y
+          # 多设备模式：TARGET_MULTI_PROFILE 在 "Target Profile" choice 中与单设备互斥；
+          # 选中后设备用 Target Devices 菜单下的 TARGET_DEVICE_* 符号多选（target-metadata.pl）
+          CONFIG_TARGET_MULTI_PROFILE=y
+          # 全部 8 个设备 profile（与标准版相同的多设备出包，单次 make 同时产出；包集为极简版）
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h10_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1500_h01_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_h10_cu_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_2p5g_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_tianyi_tyfza1_4ge_asic=y
+          CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_r10_4ge=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci=y
+          # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 argon）
+          # 的 luci-i18n-*-zh-hans 自动默认选中（luci.mk DEFAULT:=LUCI_LANG_*)
+          CONFIG_LUCI_LANG_zh_Hans=y
+          # 默认主题 Argon（自带 uci-defaults 首次刷机设为默认；含 argon-config）
+          CONFIG_PACKAGE_luci-theme-argon=y
+          # RTL9617C PON 管理界面 + tcpdump
+          CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
+          CONFIG_PACKAGE_tcpdump=y
+          # dev 精简版：只保留基础界面 + PON + tcpdump，不装 DNS 三件套/PassWall/usque/WireGuard
+          # （Go 重编译大户已移除；main 分支保留全量包）
+          # ccache 的 Kconfig 入口是 `config CCACHE ... if DEVEL`，不先开 DEVEL 会被 defconfig 静默丢弃
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          EOF
+          make defconfig
+          grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|pon|tcpdump)" .config | head -30
 
       - name: Restore framework probe (main)
         id: probe
