@@ -230,7 +230,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
   - 暂不缓存整体 `pkgbuild`（旧方案实测压缩后 16.1GB，远超 10GB 配额）：需按 `du` 实测结果做有上限的分层（如 staging + 内核/mac80211 构建树）
   - **源码时间戳统一 + 构建戳刷新**：Checkout 每次给文件打当次 mtime，而 `.prepared` 戳文件名含包目录 路径+mtime 哈希（`PKG_FILES_MD5`）、`timestamp.pl` 也比对源码 mtime；不处理则每次哈希都变、缓存里的戳全部失效，tools/toolchain 只能重编。两个工作流在 feeds 后把工作树每个文件的 mtime 改为由文件内容 md5 派生的确定时间（2000~2002，恒早于缓存戳；内容不变则跨运行/跨分支时间一致，内容一改时间必变从而只重编该包；跳过 `.git`、`build_dir/staging_dir/bin/tmp/dl/.ccache/logs`），还原缓存后按 prepared → configured → built → installed 逐层 touch 戳文件（每层间隔 1s），使同内容跨运行/跨分支哈希一致、戳恒新于源码，命中后 tools/toolchain/host 整段跳过。框架指纹 `.ci-meta/fw_fp` 仅在 main 编译成功后写入，失败不会提前落盘新指纹
   - 首次切换 v4（或指纹变化）会冷编一次 host + toolchain，之后同内容零重编
-- **dev 只读复用 main 缓存**：dev 用同一套指纹计算得到与 main 相同的动态 key，以 `actions/cache/restore@v5` 精确/前缀还原 `ccache`（滚动快照最新 v4 一份）、`toolchain`、`host`（只读不写，不保存 dev 副本，省配额）；不读取 `pkgbuild` 与 Go 缓存（dev 无 Go 包）
+- **dev 只读复用 main 缓存**：dev 与 main 使用同一套指纹算法与静态配置基线（`static_cfg_fp` 相同 → `static_suffix` 相同；探针精确命中时直接判定框架/静态配置均未变，静态配置或 target 元数据变化时自动追加后缀并清理 host/toolchain 冷编），得到与 main 相同的动态 key，以 `actions/cache/restore@v5` 精确还原 `toolchain`、`host`、`fwprobe` 并前缀还原 `ccache`（滚动快照最新 v4 一份）；只读不写、不保存 dev 副本，省配额；不读取 `pkgbuild` 与 Go 缓存（dev 无 Go 包）
 - 编译失败自动上传 `buildlogs` artifact 供排查
 
 ## dev 分支（极简版固件）

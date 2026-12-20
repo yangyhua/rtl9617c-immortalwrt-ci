@@ -200,7 +200,7 @@ jobs:
         id: fp
         run: |
           python3 - <<'PY'
-          import hashlib, os
+          import hashlib, os, re
 
           def add_file(h, path):
               h.update(b'F')
@@ -245,11 +245,60 @@ jobs:
           host_fp = hashlib.sha256(f'host\n{fw_fp}\n{tools_fp}'.encode()).hexdigest()[:24]
           tc_key_fp = hashlib.sha256(f'tc\n{fw_fp}\n{tc_fp}'.encode()).hexdigest()[:24]
 
+          # 静态层（toolchain/host/probe）相关的配置指纹：与 main 完全一致的算法与基线，
+          # 使 dev 与 main 对同一配置生成完全相同的 key（后缀为空时直接精确命中 main 的缓存）。
+          # 静态配置/target 元数据变化时 key 自动追加确定性后缀 → 精确 miss → 触发冷编，
+          # 不再依赖手工升 v4；v4 家族内基线不可变（改配置后不要更新它，避免与旧基线
+          # 未加后缀的 key 冲突），整体升级缓存家族版本时才可重设基线。
+          STATIC_CFG_BASELINE = '7649f2329e63'
+          sc = hashlib.sha256()
+          wf_cfg = []
+          board, subtarget = 'rtl9617c', 'generic'
+          try:
+              with open('.github/workflows/release.yml', encoding='utf-8', errors='replace') as wf:
+                  wf_text = wf.read()
+              mb = re.search(r'^\s*BOARD:\s*[\'"]?([A-Za-z0-9_.-]+)', wf_text, re.M)
+              ms = re.search(r'^\s*SUBTARGET:\s*[\'"]?([A-Za-z0-9_.-]+)', wf_text, re.M)
+              if mb:
+                  board = mb.group(1).strip()
+              if ms:
+                  subtarget = ms.group(1).strip()
+              m_cfg = re.search(r'cat > \.config <<[\'"]?EOF[\'"]?\r?\n(.*?)\r?\n[ \t]*EOF(?:\r?\n|$)', wf_text, re.S)
+              if m_cfg:
+                  tpl_re = re.compile(
+                      r'^CONFIG_(TARGET_(?!DEVICE_|MULTI_PROFILE|ROOTFS_)|CPU_|ARCH|HAS_|USE_|'
+                      r'GCC_|BINUTILS|MUSL|LIBC(?![A-Za-z0-9_])|TOOLCHAIN|EXTERNAL_TOOLCHAIN|'
+                      r'SOFT_FLOAT|PKG_|EXTRA_|HOST_|BUILD_|DEVEL|CCACHE|AUTOREMOVE|AUTOREBUILD|'
+                      r'REPRODUCIBLE_DEBUG_INFO|IPV6|DEBUG)[^=]*=')
+                  wf_cfg = sorted({ln.strip() for ln in m_cfg.group(1).splitlines()
+                                   if tpl_re.match(ln.strip())})
+              else:
+                  wf_cfg = ['<missing-config-template>']
+          except OSError:
+              wf_cfg = ['<missing-workflow>']
+          sc.update((f'board={board}\nsubtarget={subtarget}\ncfg:\n' + '\n'.join(wf_cfg) + '\n').encode())
+          for rel in (f'target/linux/{board}/Makefile',
+                      f'target/linux/{board}/{subtarget}/target.mk',
+                      'target/linux/Makefile'):
+              sc.update(f'T {rel}\n'.encode())
+              try:
+                  with open(rel, 'rb') as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b''):
+                          sc.update(chunk)
+              except OSError:
+                  sc.update(b'<missing>\n')
+          static_cfg_fp = sc.hexdigest()[:12]
+          static_suffix = '' if static_cfg_fp == STATIC_CFG_BASELINE else f'-c{static_cfg_fp}'
+          static_cfg_lines = 0 if wf_cfg and wf_cfg[0].startswith('<missing') else len(wf_cfg)
+
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'fw_fp={fw_fp}\n')
               f.write(f'host_fp={host_fp}\n')
               f.write(f'tc_fp={tc_key_fp}\n')
-          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp}")
+              f.write(f'static_cfg_fp={static_cfg_fp}\n')
+              f.write(f'static_suffix={static_suffix}\n')
+              f.write(f'static_cfg_lines={static_cfg_lines}\n')
+          print(f"cache fingerprints: fw={fw_fp} tools={tools_fp} tc={tc_fp} -> host_key={host_fp} tc_key={tc_key_fp} static_cfg={static_cfg_fp} lines={static_cfg_lines} suffix={static_suffix or '-'}")
           PY
 
       - name: Restore framework probe (main)
@@ -257,7 +306,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .ci-meta
-          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}
+          key: fwprobe-rtl9617c-v4-${{ steps.fp.outputs.fw_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             fwprobe-rtl9617c-v4-
 
@@ -265,14 +314,36 @@ jobs:
         id: fwcheck
         run: |
           cur='${{ steps.fp.outputs.fw_fp }}'
-          old=''
-          if [ -f .ci-meta/fw_fp ]; then old=$(tr -d '\r\n' < .ci-meta/fw_fp); fi
-          if [ "$old" = "$cur" ]; then
+          hit='${{ steps.probe.outputs.cache-hit }}'
+          cur_cfg='${{ steps.fp.outputs.static_cfg_fp }}'
+          suffix='${{ steps.fp.outputs.static_suffix }}'
+          # 精确命中 main 的探针即证明 fw_fp 与 static_suffix（等价于 static_cfg_fp）都与本次一致，
+          # 无需依赖 .ci-meta 文件内容（也避免归档缺文件时每轮误清静态层）。
+          if [ "$hit" = "true" ]; then
             echo "fw_changed=false" >> "$GITHUB_OUTPUT"
-            echo "framework fingerprint unchanged ($cur)"
+            echo "cfg_changed=false" >> "$GITHUB_OUTPUT"
+            echo "framework probe exact hit: fw=$cur static_cfg=$cur_cfg"
           else
-            echo "fw_changed=true" >> "$GITHUB_OUTPUT"
-            echo "framework fingerprint changed: old='${old:-<none>}' -> new='$cur'"
+            old=''
+            if [ -f .ci-meta/fw_fp ]; then old=$(tr -d '\r\n' < .ci-meta/fw_fp); fi
+            if [ "$old" = "$cur" ]; then
+              echo "fw_changed=false" >> "$GITHUB_OUTPUT"
+              echo "framework fingerprint unchanged ($cur)"
+            else
+              echo "fw_changed=true" >> "$GITHUB_OUTPUT"
+              echo "framework fingerprint changed: old='${old:-<none>}' -> new='$cur'"
+            fi
+            old_cfg=''
+            if [ -f .ci-meta/static_cfg ]; then old_cfg=$(tr -d '\r\n' < .ci-meta/static_cfg); fi
+            # 旧探针尚无 static_cfg 文件且当前 suffix 为空 → 当前就是基线配置，视为未变；
+            # 其余情况（新增配置后缀，或对比记录值不同）都必须清静态层冷编。
+            if [ "$old_cfg" = "$cur_cfg" ] || { [ -z "$old_cfg" ] && [ -z "$suffix" ]; }; then
+              echo "cfg_changed=false" >> "$GITHUB_OUTPUT"
+              echo "static config fingerprint unchanged ($cur_cfg)"
+            else
+              echo "cfg_changed=true" >> "$GITHUB_OUTPUT"
+              echo "static config fingerprint changed: old='${old_cfg:-<none>}' -> new='$cur_cfg' (suffix='$suffix')"
+            fi
           fi
 
       # ccache 验证：rules.mk 强制 export CCACHE_DIR=$(TOPDIR)/.ccache，会覆盖 workflow env，
@@ -294,7 +365,7 @@ jobs:
           path: |
             staging_dir/toolchain-*
             build_dir/toolchain-*
-          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}
+          key: toolchain-rtl9617c-v4-${{ steps.fp.outputs.tc_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             toolchain-rtl9617c-v4-
 
@@ -308,22 +379,22 @@ jobs:
             staging_dir/hostpkg
             build_dir/host
             build_dir/hostpkg
-          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}
+          key: host-rtl9617c-v4-${{ steps.fp.outputs.host_fp }}${{ steps.fp.outputs.static_suffix }}
           restore-keys: |
             host-rtl9617c-v4-
 
       # 分层失效判定同 main（cache-hit 仅精确命中为 'true'）：
-      # - 框架变 → 清掉还原出的旧 host/toolchain 冷编（dev 不保存缓存，只影响本次耗时）；
+      # - 框架变/静态配置变 → 清掉还原出的旧 host/hostpkg/toolchain 冷编（dev 不保存缓存，只影响本次耗时）；
       # - 仅 toolchain 变 → 清 toolchain；仅 tools 变 → 保留 host 快照按包级哈希增量重编。
       - name: Invalidate stale cache layers
         run: |
           set -euo pipefail
-          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
+          echo "cache outputs: fw_changed=${{ steps.fwcheck.outputs.fw_changed }} cfg_changed=${{ steps.fwcheck.outputs.cfg_changed }} tc_hit=${{ steps.tc_cache.outputs.cache-hit }} host_hit=${{ steps.host_cache.outputs.cache-hit }}"
           echo "  tc matched key: ${{ steps.tc_cache.outputs.cache-matched-key }}"
           echo "  host matched key: ${{ steps.host_cache.outputs.cache-matched-key }}"
-          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ]; then
-            echo "==> framework changed: clear host tools + toolchain for a cold rebuild"
-            rm -rf build_dir/host staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
+          if [ "${{ steps.fwcheck.outputs.fw_changed }}" = "true" ] || [ "${{ steps.fwcheck.outputs.cfg_changed }}" = "true" ]; then
+            echo "==> framework or static build config changed: clear host tools + toolchain for a cold rebuild"
+            rm -rf build_dir/host build_dir/hostpkg staging_dir/host staging_dir/hostpkg build_dir/toolchain-* staging_dir/toolchain-*
           elif [ "${{ steps.tc_cache.outputs.cache-hit }}" != "true" ]; then
             echo "==> toolchain cache miss: clear toolchain layers for a cold rebuild (host cache kept)"
             rm -rf build_dir/toolchain-* staging_dir/toolchain-*
@@ -387,6 +458,7 @@ jobs:
           # 注意：不能只写 '%compiler%'——ccache 会把它当命令执行且无参数，gcc 退出非 0 → 每次调用都报 Compiler check failed（0 缓存）；
           # 必须带参数（-v 输出稳定版本串，跨重建 toolchain 可复用）
           CCACHE_COMPILERCHECK: '%compiler% -v'
+          CCACHE_COMPRESSION: zstd
           CCACHE_MAXSIZE: 2G
         run: |
           echo "=== ccache BEFORE ==="
