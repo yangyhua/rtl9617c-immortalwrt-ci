@@ -91,14 +91,16 @@ jobs:
           fi
 
       - name: Push synced dev
+        id: push_dev
         if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
         run: |
           git push origin dev
           echo "synced: ${{ steps.merge.outputs.merged }}"
 
       - name: Trigger dev firmware build
-        # GITHUB_TOKEN 的 push 不会触发其他 workflow，必须显式 workflow_dispatch 触发极简版构建
-        if: steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto'
+        # GITHUB_TOKEN 的 push 不会触发其他 workflow，必须显式 workflow_dispatch 触发极简版构建；
+        # 且必须 dev 已推送成功（push_dev 成功）才触发，避免 push 失败时拿旧 dev 空跑一轮构建
+        if: ${{ !cancelled() && steps.push_dev.outcome == 'success' && (steps.merge.outputs.merged == 'clean' || steps.merge.outputs.merged == 'auto') }}
         run: |
           sleep 10
           for i in 1 2 3 4; do
