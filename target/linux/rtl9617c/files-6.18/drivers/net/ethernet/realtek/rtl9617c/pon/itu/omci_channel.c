@@ -142,7 +142,8 @@ static netdev_tx_t rtl_omci_transmit(struct sk_buff *skb, struct net_device *dev
 		dev_kfree_skb_any(packet);
 		return ret;
 	}
-	pon_event(pon, PON_EV_OMCI_TX, (u32)header[0], (u32)header[1], (u32)body);
+	pon_event(pon, PON_EV_OMCI_TX, (u32)header[2],
+		  ((u32)header[0] << 8) | header[1], (u32)body);
 	dev_consume_skb_any(skb);
 	return NETDEV_TX_OK;
 drop:
@@ -190,10 +191,9 @@ void rtl_pon_omci_receive(struct rtl9617c_pon *pon, struct napi_struct *napi,
 	skb_reset_network_header(skb);
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += body;
-	/* The transport does not decode OMCI type/tid, so the two leading wire
-	 * bytes are recorded verbatim together with the body length. */
-	pon_event_at(pon, PON_EV_OMCI_RX, 1, (u32)skb->data[0],
-		     (u32)skb->data[1], (u32)body);
+	/* Record OMCI message type (byte 2) and 16-bit TCID (bytes 0..1). */
+	pon_event_at(pon, PON_EV_OMCI_RX, 1, (u32)skb->data[2],
+		     ((u32)skb->data[0] << 8) | skb->data[1], (u32)body);
 	netif_receive_skb(skb);
 	return;
 drop:

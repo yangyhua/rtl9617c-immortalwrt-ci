@@ -249,6 +249,7 @@ struct rtl_fe_tunnel_session {
 	unsigned int cls_profile;
 	unsigned int cls_index;
 	bool cls_active;
+	bool cls_teardown;
 	u32 param_hash;
 	u8 src[RTL_FE_DUAL_DSLITE_ADDR_LEN];
 	u8 dst[RTL_FE_DUAL_DSLITE_ADDR_LEN];

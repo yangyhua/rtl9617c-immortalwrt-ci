@@ -4,7 +4,9 @@
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -14,7 +16,7 @@
 #include <linux/soc/realtek/taurus-soc.h>
 
 #define TAURUS_GLOBAL_BASE		0xf4320000
-#define TAURUS_GLOBAL_SIZE		0x1000
+#define TAURUS_GLOBAL_MAX_REG		0x3c8
 
 #define TAURUS_REG_STRAP		0x0ac
 #define TAURUS_REG_GLOBAL_CONFIG	0x0c0
@@ -85,6 +87,82 @@ struct taurus_soc_priv {
 };
 
 static struct taurus_soc_priv *glb_soc;
+
+static const struct regmap_range taurus_soc_yes_ranges[] = {
+	regmap_reg_range(0x000, TAURUS_GLOBAL_MAX_REG),
+};
+
+static const struct regmap_access_table taurus_soc_access_table = {
+	.yes_ranges = taurus_soc_yes_ranges,
+	.n_yes_ranges = ARRAY_SIZE(taurus_soc_yes_ranges),
+};
+
+static const struct regmap_config taurus_soc_regmap_config = {
+	.name = "taurus-soc",
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.max_register = TAURUS_GLOBAL_MAX_REG,
+	.rd_table = &taurus_soc_access_table,
+	.wr_table = &taurus_soc_access_table,
+	.fast_io = true,
+};
+
+static DEFINE_MUTEX(taurus_soc_syscon_lock);
+static bool taurus_soc_syscon_done;
+
+void taurus_soc_syscon_init(void)
+{
+	struct regmap_config cfg = taurus_soc_regmap_config;
+	struct device_node *np;
+	struct resource res;
+	struct regmap *regmap;
+	void __iomem *base;
+	resource_size_t size;
+	int ret;
+
+	mutex_lock(&taurus_soc_syscon_lock);
+	if (taurus_soc_syscon_done)
+		goto unlock;
+
+	np = of_find_compatible_node(NULL, NULL, "realtek,taurus-soc");
+	if (!np)
+		goto unlock;
+
+	if (of_address_to_resource(np, 0, &res))
+		goto put_node;
+
+	size = resource_size(&res);
+	if (size < sizeof(u32))
+		goto put_node;
+
+	base = of_iomap(np, 0);
+	if (!base)
+		goto put_node;
+
+	cfg.max_register = min_t(u32, size - sizeof(u32), TAURUS_GLOBAL_MAX_REG);
+	regmap = regmap_init_mmio(NULL, base, &cfg);
+	if (IS_ERR(regmap)) {
+		iounmap(base);
+		goto put_node;
+	}
+
+	ret = of_syscon_register_regmap(np, regmap);
+	if (ret) {
+		regmap_exit(regmap);
+		iounmap(base);
+		if (ret == -EEXIST)
+			taurus_soc_syscon_done = true;
+		goto put_node;
+	}
+
+	taurus_soc_syscon_done = true;
+put_node:
+	of_node_put(np);
+unlock:
+	mutex_unlock(&taurus_soc_syscon_lock);
+}
+EXPORT_SYMBOL_GPL(taurus_soc_syscon_init);
 
 static int taurus_smc_buff_read(u32 smc_id, void *buf, size_t len)
 {
@@ -229,6 +307,8 @@ static int taurus_soc_probe(struct platform_device *pdev)
 	soc = devm_kzalloc(&pdev->dev, sizeof(*soc), GFP_KERNEL);
 	if (!soc)
 		return -ENOMEM;
+
+	taurus_soc_syscon_init();
 
 	glb = syscon_node_to_regmap(pdev->dev.of_node);
 	if (IS_ERR(glb))

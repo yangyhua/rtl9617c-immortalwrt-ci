@@ -47,13 +47,19 @@ ROLLING_FAMILIES = {
     'gobuild-rtl9617c-v4-',
     'gomod-rtl9617c-v4-',
 }
+RUSTHOST_FAMILY = 'rusthost-rtl9617c-v4-'
+RUSTBOOT_FAMILY = 'rustboot-rtl9617c-v4-'
 STATIC_FAMILIES = {
     'toolchain-rtl9617c-v4-',
     'host-rtl9617c-v4-',
     'fwprobe-rtl9617c-v4-',
+    RUSTHOST_FAMILY,
+    RUSTBOOT_FAMILY,
 }
 PKG_FAMILY = 'singboxpkg-rtl9617c-v4-'
 ALL_FAMILIES = ROLLING_FAMILIES | STATIC_FAMILIES | {PKG_FAMILY}
+# Strict content-addressed families: exact key match only, no prefix fallback.
+NO_FALLBACK_FAMILIES = {PKG_FAMILY, RUSTHOST_FAMILY, RUSTBOOT_FAMILY}
 EXPECTED_KEEP = {
     'toolchain-rtl9617c-v4-': 2,
     'host-rtl9617c-v4-': 2,
@@ -62,6 +68,8 @@ EXPECTED_KEEP = {
     'gobuild-rtl9617c-v4-': 1,
     'gomod-rtl9617c-v4-': 1,
     PKG_FAMILY: 2,
+    RUSTHOST_FAMILY: 2,
+    RUSTBOOT_FAMILY: 2,
 }
 
 BASE_EPOCH = 946684800  # 2000-01-01 00:00:00 UTC (script touches local 2000-01-01)
@@ -358,7 +366,7 @@ class WorkflowAudit:
                     f'restore={sorted(rpaths)} save={sorted(spaths)}')
 
             rks = rs['with'].get('restore-keys')
-            if fam == PKG_FAMILY:
+            if fam in NO_FALLBACK_FAMILIES:
                 a.check(not rks, f'{fam}: no restore-keys fallback (strict content-addressed hit)')
             else:
                 entries = []
@@ -394,7 +402,8 @@ class WorkflowAudit:
         # Package cache specific gates
         pkg_r = r_by_fam.get(PKG_FAMILY, {})
         pkg_s = s_by_fam.get(PKG_FAMILY, {})
-        for fam in ('fwprobe-rtl9617c-v4-', 'toolchain-rtl9617c-v4-', 'host-rtl9617c-v4-'):
+        for fam in ('fwprobe-rtl9617c-v4-', 'toolchain-rtl9617c-v4-', 'host-rtl9617c-v4-',
+                    RUSTHOST_FAMILY, RUSTBOOT_FAMILY):
             rs, ss = r_by_fam.get(fam), s_by_fam.get(fam)
             if rs and ss:
                 a.check('static_suffix' in str(rs['with'].get('key', ''))
@@ -417,6 +426,9 @@ class WorkflowAudit:
                 'fingerprint step maps baseline-matching static cfg to empty suffix')
         a.check('static_cfg_lines=' in fp_py and "startswith('<missing')" in fp_py,
                 'fingerprint step exposes parsed template line count for drift detection')
+        a.check('feeds/packages/lang/rust' in fp_py and 'rust_feed_fp' in fp_py
+                and "f'host\\n{fw_fp}\\n{tools_fp}\\n{rust_feed_fp}'" in fp_py,
+                'fingerprint step hashes rust feed tree and includes it in host_fp')
         inv_run = self.step('Invalidate stale cache layers')['run']
         a.check('cfg_changed' in inv_run and 'build_dir/toolchain-*' in inv_run
                 and 'build_dir/host' in inv_run,
@@ -448,6 +460,7 @@ class WorkflowAudit:
 
         a.section('Step ordering invariants')
         constraints = [
+            ('Update and install feeds', 'Compute cache fingerprints'),
             ('Compute cache fingerprints', 'Restore framework probe'),
             ('Restore framework probe', 'Check framework fingerprint'),
             ('Check framework fingerprint', 'Invalidate stale cache layers'),
@@ -469,6 +482,19 @@ class WorkflowAudit:
             ('Verify package build dirs before cache save', 'Drop stale package cache entry before save'),
             ('Drop stale package cache entry before save', 'Save libcronet + sing-box package builds'),
             ('Write cache fingerprint metadata', 'Save framework probe'),
+            ('Update and install feeds', 'Compute rust host cache key'),
+            ('Compute rust host cache key', 'Restore rust host build cache'),
+            ('Restore host tools', 'Restore rust host build cache'),
+            ('Restore rust host build cache', 'Stage rust host build stamps'),
+            ('Refresh restored package stamps', 'Stage rust host build stamps'),
+            ('Stage rust host build stamps', 'Restore rust bootstrap cache'),
+            ('Restore rust bootstrap cache', 'Refresh restored build stamps'),
+            ('Stage rust host build stamps', 'Refresh restored build stamps'),
+            ('Compile firmware', 'Snapshot rust host build cache payloads'),
+            ('Snapshot rust host build cache payloads', 'Drop stale host cache entry before save'),
+            ('Drop stale host cache entry before save', 'Save host tools'),
+            ('Snapshot rust host build cache payloads', 'Save rust host build cache'),
+            ('Snapshot rust host build cache payloads', 'Save rust bootstrap cache'),
             ('Save libcronet + sing-box package builds', 'Prune old cache entries'),
             ("Generate per-device config", 'Restore cached libcronet + sing-box builds'),
         ]
@@ -537,6 +563,88 @@ class WorkflowAudit:
                 'build stamp refresh excludes meta stamps from the unordered batch and touches them explicitly')
         a.check(build_ref_run.index('touch_stamp_dirs') < build_ref_run.index('touch_meta_stamps'),
                 'meta compile stamps are refreshed after package installed stamps')
+        for phase in ('.prepared*', '.configured', '.built'):
+            a.check(f"touch_named '{phase}' build_dir/host build_dir/hostpkg build_dir/toolchain-* build_dir/target-*/host" in build_ref_run,
+                    f'build stamp refresh also reorders rust host stamps for {phase}')
+        rustkey_step = self.step('Compute rust host cache key')
+        rustkey_py = extract_python_blocks(rustkey_step['run'])[0]
+        a.check('feeds/packages/lang/rust' not in rustkey_py
+                and 'RUST_FEED_FP' in rustkey_py and 'rusthost_fp' in rustkey_py
+                and 'rustboot_fp' in rustkey_py,
+                'rust cache keys derive from single rust feed fingerprint computed in fingerprint step')
+        for tok in ("FW_FP", "TC_KEY_FP", "RUST_FEED_FP",
+                    "steps.fp.outputs.fw_fp", "steps.fp.outputs.tc_fp",
+                    "steps.fp.outputs.rust_feed_fp"):
+            a.check(tok in json.dumps(rustkey_step), f'rust key step consumes {tok}')
+        rrh = self.step('Restore rust host build cache')
+        for tok in ("steps.host_cache.outputs.cache-matched-key != ''",
+                    "steps.tc_cache.outputs.cache-hit == 'true'",
+                    "steps.fwcheck.outputs.fw_changed != 'true'",
+                    "steps.fwcheck.outputs.cfg_changed != 'true'"):
+            a.check(tok in str(rrh.get('if', '')), f'rust host cache restore is guarded by {tok}', str(rrh.get('if')))
+        rrb = self.step('Restore rust bootstrap cache')
+        rrb_if = str(rrb.get('if', ''))
+        a.check("steps.rusthost_cache.outputs.cache-hit != 'true'" in rrb_if
+                and "steps.ruststage.outputs.incomplete == 'true'" in rrb_if,
+                'rust bootstrap cache restored on rust host miss or stage self-heal (incomplete)', rrb_if)
+        ruststage_step = self.step('Stage rust host build stamps')
+        ruststage_run = ruststage_step['run']
+        a.check(ruststage_step.get('id') == 'ruststage', 'rust stamp stage step id is ruststage')
+        for tok in ('.ci-rusthost', '.prepared*', '.configured', '.built', 'incomplete cached rust host stamp dir',
+                    'staging_dir/host/stamp/.rust_installed', 'staging_dir/hostpkg/stamp/.rust_installed',
+                    '.ci_rust_feed_fp', 'RUST_FEED_FP',
+                    'incomplete=true', 'incomplete=false', 'actions/caches', 'DELETE', 'RUSTHOST_KEY'):
+            a.check(tok in ruststage_run, f'rust stage step handles {tok!r}')
+        ruststage_env = ruststage_step.get('env', {})
+        a.check('GITHUB_TOKEN' in str(ruststage_env)
+                and 'RUSTHOST_KEY' in str(ruststage_env)
+                and 'rust_feed_fp' in str(ruststage_env.get('RUST_FEED_FP', '')),
+                'rust stage step checks rust feed marker and can self-heal stale rust host cache entry')
+        rustsnap_step = self.step('Snapshot rust host build cache payloads')
+        rustsnap_run = rustsnap_step['run']
+        a.check(rustsnap_step.get('id') == 'rustsnap', 'rust snapshot step id is rustsnap')
+        for tok in ('.ci-rusthost', '.prepared*', '.configured', '.built', '.rust_installed',
+                    'stamps_ready=true', 'boot_ready=true', 'dl/rustc',
+                    '.ci_rust_feed_fp', 'RUST_FEED_FP'):
+            a.check(tok in rustsnap_run, f'rust snapshot step handles {tok!r}')
+        rustsnap_env = rustsnap_step.get('env', {})
+        a.check('rust_feed_fp' in str(rustsnap_env.get('RUST_FEED_FP', '')),
+                'rust snapshot step writes current rust feed marker into host cache')
+        a.check(self.step('Save rust host build cache')['with']['path'] == '.ci-rusthost'
+                and self.step('Save rust bootstrap cache')['with']['path'] == 'dl/rustc',
+                'rust cache saves archive stamp snapshot and dl/rustc bootstrap cache separately')
+
+        # rust host 产物在 host 缓存中，而 host key 不包含 rust feed/toolchain 指纹：
+        # 编译期只要 rust 重编（rusthost 戳 miss 或 Stage 判定残缺拒绝放戳），就必须先删旧
+        # host 条目（否则同名 key 不可覆盖）再重存 host；rusthost 残缺快照同样自愈重存。
+        host_save_step = self.step('Save host tools')
+        host_save_if = str(host_save_step.get('if', ''))
+        for tok in ("steps.host_cache.outputs.cache-hit != 'true'",
+                    "steps.rustsnap.outputs.stamps_ready == 'true'",
+                    "steps.rusthost_cache.outputs.cache-hit != 'true'",
+                    "steps.ruststage.outputs.incomplete == 'true'"):
+            a.check(tok in host_save_if, f'save host tools covers rust rebuild case {tok}', host_save_if)
+        save_rh_if = str(self.step('Save rust host build cache').get('if', ''))
+        for tok in ("steps.rusthost_cache.outputs.cache-hit != 'true'",
+                    "steps.ruststage.outputs.incomplete == 'true'",
+                    "steps.rustsnap.outputs.stamps_ready == 'true'"):
+            a.check(tok in save_rh_if, f'save rust host cache re-saves stale snapshot case {tok}', save_rh_if)
+        hostdrop_step = self.step('Drop stale host cache entry before save')
+        a.check(hostdrop_step.get('id') == 'hostdrop', 'pre-save stale host drop step id is hostdrop')
+        hd_if = str(hostdrop_step.get('if', ''))
+        for tok in ("steps.host_cache.outputs.cache-hit == 'true'",
+                    "steps.rustsnap.outputs.stamps_ready == 'true'",
+                    "steps.rusthost_cache.outputs.cache-hit != 'true'",
+                    "steps.ruststage.outputs.incomplete == 'true'"):
+            a.check(tok in hd_if, f'host cache pre-save drop condition covers {tok}', hd_if)
+        hd_run = hostdrop_step['run']
+        for tok in ('actions/caches', 'DELETE', 'HOST_KEY'):
+            a.check(tok in hd_run, f'host pre-save drop handles {tok!r}')
+        hd_env = hostdrop_step.get('env', {})
+        a.check('host-rtl9617c-v4-' in str(hd_env.get('HOST_KEY', '')),
+                'host pre-save drop targets the exact host cache family key', str(hd_env.get('HOST_KEY')))
+        a.check('GITHUB_TOKEN' in str(hd_env),
+                'host pre-save drop can authenticate against the caches API')
 
         drop_step = self.step('Drop stale package cache entry before save')
         drop_run = drop_step['run']
@@ -562,6 +670,10 @@ class WorkflowAudit:
             'refresh_build': self.step('Refresh restored build stamps')['run'],
             'verify_pkg': ver_step['run'],
             'prune': prune_py,
+            'rustkey': rustkey_py,
+            'ruststage': ruststage_run,
+            'rustsnap': rustsnap_run,
+            'hostdrop': hd_run,
         }
 
 
@@ -876,6 +988,8 @@ FP_FILES = {
     'scripts/config/conf.c': 'int main(void){return 0;}\n',
     'tools/cmake/Makefile': 'cmake\n',
     'toolchain/gcc/Makefile': 'gcc\n',
+    'feeds/packages/lang/rust/Makefile': 'PKG_VERSION:=1.96.1\n',
+    'feeds/packages/lang/rust/rust-values.mk': 'x\n',
 }
 
 
@@ -928,6 +1042,31 @@ def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
     a.check(r['fw_fp'] == base['fw_fp'] and r['host_fp'] == base['host_fp'] and r['tc_fp'] != base['tc_fp'],
             'toolchain change changes only toolchain fingerprint')
     write_file(os.path.join(root, 'toolchain/gcc/Makefile'), FP_FILES['toolchain/gcc/Makefile'])
+
+    r = mutate('feeds/packages/lang/rust/Makefile', 'PKG_VERSION:=1.99.1\n')
+    a.check(r['fw_fp'] == base['fw_fp'] and r['tc_fp'] == base['tc_fp']
+            and r['host_fp'] != base['host_fp']
+            and r['rust_feed_fp'] != base['rust_feed_fp'],
+            'rust feed change rotates host + rust feed fingerprints only')
+    write_file(os.path.join(root, 'feeds/packages/lang/rust/Makefile'),
+               FP_FILES['feeds/packages/lang/rust/Makefile'])
+
+    r = mutate('feeds/packages/lang/rust/rust-values.mk', 'y\n')
+    a.check(r['fw_fp'] == base['fw_fp'] and r['tc_fp'] == base['tc_fp']
+            and r['host_fp'] != base['host_fp']
+            and r['rust_feed_fp'] != base['rust_feed_fp'],
+            'rust feed auxiliary file change rotates host + rust feed fingerprints')
+    write_file(os.path.join(root, 'feeds/packages/lang/rust/rust-values.mk'),
+               FP_FILES['feeds/packages/lang/rust/rust-values.mk'])
+
+    shutil.rmtree(os.path.join(root, 'feeds'))
+    miss = run()
+    a.check(miss['rust_feed_fp'] != base['rust_feed_fp'] and miss['host_fp'] != base['host_fp']
+            and miss['fw_fp'] == base['fw_fp'] and miss['tc_fp'] == base['tc_fp'],
+            'missing rust feed tree yields distinct host/rust feed fingerprints')
+    a.check(miss == run(), 'missing rust feed fallback is deterministic')
+    for rel, content in FP_FILES.items():
+        write_file(os.path.join(root, rel), content)
 
     # --- static config fingerprint (target metadata + toolchain-relevant .config template) ---
     st = run()
@@ -1041,8 +1180,10 @@ def sim_real_fingerprint(a: Auditor, code: str, workflow_path: str, parent: str)
         a.check(False, 'real repository fingerprint step runs', (r.stdout + r.stderr)[:300])
         return
     data = parse_github_output(out)
-    for k in ('fw_fp', 'host_fp', 'tc_fp', 'static_cfg_fp', 'static_suffix', 'static_cfg_lines'):
+    for k in ('fw_fp', 'host_fp', 'tc_fp', 'rust_feed_fp', 'static_cfg_fp', 'static_suffix', 'static_cfg_lines'):
         a.check(k in data, f'real fingerprint output has {k}')
+    a.check(bool(re.fullmatch(r'[0-9a-f]{24}', data.get('rust_feed_fp', ''))),
+            'real rust_feed_fp is 24-hex', data.get('rust_feed_fp'))
     fp = data.get('static_cfg_fp', '')
     a.check(bool(re.fullmatch(r'[0-9a-f]{12}', fp)), 'real static_cfg_fp is 12-hex', fp)
     try:
@@ -1383,6 +1524,7 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
         'host_b': os.path.join(root, 'build_dir/host/pkg-b'),
         'hostpkg_c': os.path.join(root, 'build_dir/hostpkg/pkg-c'),
         'toolchain_d': os.path.join(root, 'build_dir/toolchain-a/gcc'),
+        'rusthost_e': os.path.join(root, 'build_dir/target-aarch64_cortex-a53_musl/host/rustc-1.99.1-src'),
     }
     for d in dirs.values():
         os.makedirs(d, exist_ok=True)
@@ -1392,6 +1534,7 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
     write_file(os.path.join(root, 'staging_dir/host/stamp/.pkg-a_installed'), '')
     write_file(os.path.join(root, 'staging_dir/host/stamp/.tools_compile_abc'), '')
     write_file(os.path.join(root, 'staging_dir/hostpkg/stamp/.pkg-c_installed'), '')
+    write_file(os.path.join(root, 'staging_dir/hostpkg/stamp/.rust_installed'), '')
     write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_installed'), '')
     write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.gcc_final_installed'), '')
     write_file(os.path.join(root, 'staging_dir/toolchain-a/stamp/.toolchain_compile'), '')
@@ -1418,6 +1561,7 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
     installed_paths = [
         'staging_dir/host/stamp/.pkg-a_installed',
         'staging_dir/hostpkg/stamp/.pkg-c_installed',
+        'staging_dir/hostpkg/stamp/.rust_installed',
         'staging_dir/toolchain-a/stamp/.gcc_installed',
         'staging_dir/toolchain-a/stamp/.gcc_final_installed',
     ]
@@ -1432,6 +1576,210 @@ def sim_refresh_build(a: Auditor, script: str, parent: str) -> None:
             f'tools={tools_meta} tc={tc_meta} installed_max={max(installed_ts)}')
     a.check(tc_check > max(installed_ts),
             'toolchain_check meta stamp is also refreshed after installed stamps', str(tc_check))
+    rust_dir = dirs['rusthost_e']
+    rust_built = os.stat(os.path.join(rust_dir, '.built')).st_mtime_ns
+    rust_inst = os.stat(os.path.join(root, 'staging_dir/hostpkg/stamp/.rust_installed')).st_mtime_ns
+    a.check(rust_inst > rust_built,
+            'rust host installed stamp refreshed after restored rust host build stamps',
+            f'installed={rust_inst} built={rust_built}')
+    a.check("touch_named '.built' build_dir/host build_dir/hostpkg build_dir/toolchain-* build_dir/target-*/host" in script,
+            'refresh script touches rust host .built stamps in the built phase')
+
+
+def sim_rust_cache(a: Auditor, key_code: str, stage_script: str, snap_script: str, parent: str) -> None:
+    a.section('Simulation: rust host cache key / stamp stage / snapshot')
+    kroot = os.path.join(parent, 'rustkeyroot')
+    os.makedirs(kroot, exist_ok=True)
+    feed0 = 'a' * 24
+
+    def runkey(fw='fw1', tc='tc1', feed=feed0):
+        out = os.path.join(kroot, 'rk_out.txt').replace('\\', '/')
+        if os.path.exists(out):
+            os.remove(out)
+        r = run_python(key_code, kroot, {'FW_FP': fw, 'TC_KEY_FP': tc,
+                                         'RUST_FEED_FP': feed, 'GITHUB_OUTPUT': out})
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr or r.stdout)
+        return parse_github_output(out)
+
+    k0 = runkey()
+    for k in ('rust_feed_fp', 'rusthost_fp', 'rustboot_fp'):
+        a.check(bool(re.fullmatch(r'[0-9a-f]{24}', k0.get(k, ''))),
+                f'rust cache key output {k} is 24-hex', k0.get(k))
+    a.check(k0.get('rust_feed_fp') == feed0,
+            'rust key step passes through the feed fingerprint from the fp step', k0.get('rust_feed_fp'))
+    a.check(runkey() == k0, 'rust cache keys are deterministic')
+    k_tc = runkey(tc='tc2')
+    a.check(k_tc['rusthost_fp'] != k0['rusthost_fp'] and k_tc['rustboot_fp'] == k0['rustboot_fp'],
+            'toolchain fingerprint rotates rusthost key but keeps rustboot key')
+    k_fw = runkey(fw='fw2')
+    a.check(k_fw['rusthost_fp'] != k0['rusthost_fp'] and k_fw['rustboot_fp'] == k0['rustboot_fp'],
+            'framework fingerprint rotates rusthost key but keeps rustboot key')
+    feed1 = 'b' * 24
+    k_feed = runkey(feed=feed1)
+    a.check(k_feed['rust_feed_fp'] == feed1 and
+            k_feed['rusthost_fp'] != k0['rusthost_fp'] and k_feed['rustboot_fp'] != k0['rustboot_fp'],
+            'rust feed fingerprint change rotates rusthost and rustboot keys')
+
+    tgt = 'build_dir/target-aarch64_cortex-a53_musl/host/rustc-1.96.1-src'
+
+    feed0 = 'a' * 24
+
+    def runstage(root):
+        out = os.path.join(root, 'stage_out.txt')
+        if os.path.exists(out):
+            os.remove(out)
+        r = run_bash(stage_script, root, {
+            'GITHUB_OUTPUT': out.replace('\\', '/'),
+            'RUSTHOST_KEY': 'rusthost-rtl9617c-v4-testkey',
+            'RUST_FEED_FP': feed0,
+            'GITHUB_TOKEN': '',
+            'GITHUB_REPOSITORY': '',
+        })
+        return r, (parse_github_output(out) if os.path.exists(out) else {})
+
+    sroot = os.path.join(parent, 'ruststage')
+    cached = os.path.join(sroot, '.ci-rusthost', tgt)
+    for fn in ('.prepared_abc_0', '.configured', '.built'):
+        write_file(os.path.join(cached, fn), '')
+    bad = os.path.join(sroot, '.ci-rusthost/build_dir/target-aarch64_cortex-a53_musl/host/rustc-2.0.0-src')
+    write_file(os.path.join(bad, '.prepared_abc_0'), '')
+    write_file(os.path.join(bad, '.built'), '')  # missing .configured -> incomplete
+    write_file(os.path.join(sroot, 'staging_dir/hostpkg/stamp/.rust_installed'), '')
+    write_file(os.path.join(sroot, 'staging_dir/host/.ci_rust_feed_fp'), feed0 + '\n')
+    for dirpath, dirnames, files in os.walk(sroot, topdown=False):
+        for fn in files:
+            os.utime(os.path.join(dirpath, fn), (OLD_TS, OLD_TS))
+        for dn in dirnames:
+            os.utime(os.path.join(dirpath, dn), (OLD_TS, OLD_TS))
+    r, out1 = runstage(sroot)
+    a.check(r.returncode == 0, 'rust stamp stage script exits 0', (r.stderr or r.stdout)[:200])
+    for fn in ('.prepared_abc_0', '.configured', '.built'):
+        a.check(os.path.isfile(os.path.join(sroot, tgt, fn)),
+                f'stage restores {fn} into build_dir/target-*/host/rustc-*')
+    a.check(not os.path.exists(os.path.join(sroot, 'build_dir/target-aarch64_cortex-a53_musl/host/rustc-2.0.0-src')),
+            'stage skips incomplete cached rust stamp dir (no false skip)')
+    a.check(out1.get('incomplete') == 'true',
+            'stage reports incomplete=true when any cached rust stamp dir is incomplete', str(out1))
+
+    # 守卫：host 缓存缺 .rust_installed（旧 host 快照）时，即使缓存的 rust 戳完整也拒绝放戳，
+    # 避免跳过 Host/Compile 却随后在 Host/Install 找不到 build/dist 而失败。
+    noinst = os.path.join(parent, 'ruststage_noinst')
+    ncached = os.path.join(noinst, '.ci-rusthost', tgt)
+    for fn in ('.prepared_abc_0', '.configured', '.built'):
+        write_file(os.path.join(ncached, fn), '')
+    os.makedirs(os.path.join(noinst, 'staging_dir/host/stamp'), exist_ok=True)
+    write_file(os.path.join(noinst, 'staging_dir/host/.ci_rust_feed_fp'), feed0 + '\n')
+    r, out_ni = runstage(noinst)
+    a.check(r.returncode == 0 and out_ni.get('incomplete') == 'true'
+            and not os.path.exists(os.path.join(noinst, tgt)),
+            'stage refuses stamps and marks incomplete when host cache lacks .rust_installed',
+            str(out_ni) + ' ' + (r.stdout or '')[:120])
+
+    # .ci-rusthost 存在但没有任何完整 rustc 构建目录 -> 视为残缺快照
+    nobody = os.path.join(parent, 'ruststage_nodirs')
+    os.makedirs(os.path.join(nobody, '.ci-rusthost'), exist_ok=True)
+    write_file(os.path.join(nobody, 'staging_dir/host/stamp/.rust_installed'), '')
+    write_file(os.path.join(nobody, 'staging_dir/host/.ci_rust_feed_fp'), feed0 + '\n')
+    r, out_nb = runstage(nobody)
+    a.check(r.returncode == 0 and out_nb.get('incomplete') == 'true',
+            'stage reports incomplete=true when cached snapshot contains no complete rustc dir',
+            str(out_nb) + ' ' + (r.stdout or '')[:120])
+
+    # 标记守卫：host 缓存的 rust feed 标记缺失或不匹配当前 feed（例如前缀回退拿到另一 feed
+    # 的 host 快照，而旧 rusthost 戳仍精确命中）时拒绝放戳，避免 rustc 产物与戳错配。
+    for tag, marker in (('mismatch', 'b' * 24 + '\n'), ('missing', None)):
+        mroot = os.path.join(parent, 'ruststage_marker_' + tag)
+        mcached = os.path.join(mroot, '.ci-rusthost', tgt)
+        for fn in ('.prepared_abc_0', '.configured', '.built'):
+            write_file(os.path.join(mcached, fn), '')
+        write_file(os.path.join(mroot, 'staging_dir/host/stamp/.rust_installed'), '')
+        if marker is not None:
+            write_file(os.path.join(mroot, 'staging_dir/host/.ci_rust_feed_fp'), marker)
+        r, out_m = runstage(mroot)
+        a.check(r.returncode == 0 and out_m.get('incomplete') == 'true'
+                and not os.path.exists(os.path.join(mroot, tgt)),
+                f'stage refuses stamps when host rust feed marker is {tag}',
+                str(out_m) + ' ' + (r.stdout or '')[:160])
+
+    # 无 rusthost 缓存还原（.ci-rusthost 不存在）-> no-op 且 incomplete=false
+    empty = os.path.join(parent, 'ruststage_empty')
+    os.makedirs(empty, exist_ok=True)
+    r, out_e = runstage(empty)
+    a.check(r.returncode == 0 and 'no cached rust host stamps' in r.stdout
+            and out_e.get('incomplete') == 'false',
+            'stage script is a no-op with incomplete=false when rust stamp cache was not restored',
+            r.stdout[:120] + ' ' + str(out_e))
+
+    # 自愈删除：Stage 的嵌入式 Python 必须只删除精确匹配的 rusthost 缓存条目
+    blocks = extract_python_blocks(stage_script)
+    a.check(bool(blocks), 'rust stage step contains embedded self-heal deletion script')
+    if blocks:
+        code_file = os.path.join(parent, 'ruststage_delete.py')
+        runner_file = os.path.join(parent, 'ruststage_delete_runner.py')
+        write_file(code_file, blocks[0])
+        write_file(runner_file, PRUNE_RUNNER)
+        dkey = 'rusthost-rtl9617c-v4-testkey'
+        log = os.path.join(parent, 'ruststage_delete_api.log')
+        env = {
+            'GITHUB_TOKEN': 'test-token',
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'RUSTHOST_KEY': dkey,
+            'FAKE_API_LOG': log,
+            'FAKE_CACHES': json.dumps([
+                {'id': 91, 'key': 'rusthost-rtl9617c-v4-other'},
+                {'id': 92, 'key': dkey},
+            ]),
+        }
+        rd = run_python(open(runner_file, encoding='utf-8').read(), parent, env, args=[code_file])
+        calls = []
+        if os.path.exists(log):
+            with open(log, encoding='utf-8') as f:
+                calls = [ln.strip() for ln in f if ln.strip()]
+        a.check(rd.returncode == 0
+                and any(c.startswith('DELETE ') and c.endswith('/actions/caches/92') for c in calls)
+                and not any(c.startswith('DELETE ') and not c.endswith('/actions/caches/92') for c in calls),
+                'rust stage self-heal deletes only the exact stale rust host cache entry', str(calls))
+        a.check('deleted incomplete rust host cache entry' in rd.stdout,
+                'rust stage self-heal logs the deleted rust host entry', rd.stdout.strip()[:200])
+
+    wroot = os.path.join(parent, 'rustsnap')
+    d = os.path.join(wroot, tgt)
+    for fn in ('.prepared_abc_0', '.configured', '.built', 'payload.c'):
+        write_file(os.path.join(d, fn), '')
+    write_file(os.path.join(wroot, 'staging_dir/host/stamp/.rust_installed'), '')
+    write_file(os.path.join(wroot, 'dl/rustc/rustc-1.96.1-x86_64-unknown-linux-gnu.tar.xz'), 'tar')
+
+    def runsnap():
+        out = os.path.join(wroot, 'snap_out.txt').replace('\\', '/')
+        if os.path.exists(out):
+            os.remove(out)
+        r = run_bash(snap_script, wroot, {'GITHUB_OUTPUT': out, 'RUST_FEED_FP': feed0})
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout)[:300])
+        return parse_github_output(out)
+
+    snap = runsnap()
+    a.check(snap.get('stamps_ready') == 'true' and snap.get('boot_ready') == 'true',
+            'snapshot reports stamps_ready/boot_ready when complete', str(snap))
+    marker_path = os.path.join(wroot, 'staging_dir/host/.ci_rust_feed_fp')
+    marker_txt = open(marker_path, encoding='utf-8').read().strip() if os.path.isfile(marker_path) else ''
+    a.check(marker_txt == feed0,
+            'snapshot writes current rust feed marker into staging_dir/host for host cache',
+            marker_txt)
+    saved = os.path.join(wroot, '.ci-rusthost', tgt)
+    a.check(os.path.isfile(os.path.join(saved, '.built'))
+            and os.path.isfile(os.path.join(saved, '.prepared_abc_0'))
+            and not os.path.exists(os.path.join(saved, 'payload.c')),
+            'snapshot copies only build stamps, not the 23G build payload')
+    os.remove(os.path.join(d, '.built'))
+    snap2 = runsnap()
+    a.check(snap2.get('stamps_ready') == 'false',
+            'incomplete rust host dir is not marked ready for caching', str(snap2))
+    write_file(os.path.join(d, '.built'), '')
+    shutil.rmtree(os.path.join(wroot, 'dl'))
+    snap3 = runsnap()
+    a.check(snap3.get('boot_ready') == 'false', 'missing dl/rustc reports boot_ready=false', str(snap3))
 
 
 PRUNE_RUNNER = r'''
@@ -1623,6 +1971,57 @@ def sim_drop_stale(a: Auditor, drop_run: str, parent: str) -> None:
             'pre-save drop reports absent entry', r2.stdout.strip()[:200])
 
 
+def sim_drop_host(a: Auditor, drop_run: str, parent: str) -> None:
+    """Exercise the pre-save stale host cache deletion (rust rebuild path) against a fake API."""
+    a.section('Simulation: pre-save stale host cache drop (rust rebuild)')
+    blocks = extract_python_blocks(drop_run)
+    if not blocks:
+        a.check(False, 'host pre-save drop step contains an embedded deletion script')
+        return
+    code_file = os.path.join(parent, 'host_drop.py')
+    runner_file = os.path.join(parent, 'host_drop_runner.py')
+    write_file(code_file, blocks[0])
+    write_file(runner_file, PRUNE_RUNNER)
+    key = 'host-rtl9617c-v4-hfp123'
+
+    def run(tag, caches):
+        log = os.path.join(parent, f'host_drop_{tag}.log')
+        if os.path.exists(log):
+            os.remove(log)
+        env = {
+            'GITHUB_TOKEN': 'test-token',
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'HOST_KEY': key,
+            'FAKE_API_LOG': log,
+            'FAKE_CACHES': json.dumps(caches),
+        }
+        r = run_python(open(runner_file, encoding='utf-8').read(), parent, env, args=[code_file])
+        if r.returncode != 0:
+            raise RuntimeError((r.stdout + r.stderr)[:400])
+        calls = []
+        if os.path.exists(log):
+            with open(log, encoding='utf-8') as f:
+                calls = [ln.strip() for ln in f if ln.strip()]
+        return r, calls
+
+    r1, calls1 = run('present', [
+        {'id': 61, 'key': 'host-rtl9617c-v4-other'},
+        {'id': 62, 'key': key},
+        {'id': 63, 'key': key + '-cabcdef'},
+    ])
+    a.check(any(c.startswith('DELETE ') and c.endswith('/actions/caches/62') for c in calls1)
+            and not any(c.startswith('DELETE ') and not c.endswith('/actions/caches/62') for c in calls1),
+            'pre-save host drop deletes only exact matching host cache entry', str(calls1))
+    a.check('deleted stale host cache entry before save' in r1.stdout,
+            'pre-save host drop logs deletion', r1.stdout.strip()[:200])
+
+    r2, calls2 = run('absent', [{'id': 61, 'key': 'host-rtl9617c-v4-other'}])
+    a.check(not any(c.startswith('DELETE ') for c in calls2),
+            'pre-save host drop is a no-op when no stale entry exists', str(calls2))
+    a.check('no stale host cache entry present' in r2.stdout,
+            'pre-save host drop reports absent entry', r2.stdout.strip()[:200])
+
+
 # ---------------------------------------------------------------------------
 # Live cache inventory
 # ---------------------------------------------------------------------------
@@ -1727,7 +2126,9 @@ def main() -> int:
         sim_verify_pkg(audit, wa.scripts['verify_pkg'], parent)
         sim_refresh_delete(audit, wa.scripts['refresh_pkg'], parent)
         sim_drop_stale(audit, wa.scripts['drop_pkg'], parent)
+        sim_drop_host(audit, wa.scripts['hostdrop'], parent)
         sim_refresh_build(audit, wa.scripts['refresh_build'], parent)
+        sim_rust_cache(audit, wa.scripts['rustkey'], wa.scripts['ruststage'], wa.scripts['rustsnap'], parent)
         sim_prune(audit, wa.scripts['prune'], parent)
         if args.live:
             fams = extract_assignment(wa.scripts['prune'], 'FAMILIES')

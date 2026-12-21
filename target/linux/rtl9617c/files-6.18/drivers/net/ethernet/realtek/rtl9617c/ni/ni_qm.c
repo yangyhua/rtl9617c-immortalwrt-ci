@@ -178,8 +178,15 @@ static void rtl_ni_l3fe_pp_err_fwd_init(struct rtl9617c_ni *ni)
 #define QM_WAN_PORT_FIRST		16
 #define QM_WAN_PORT_LAST		32
 #define QM_CPU_PORT			16
+#define QM_OAM_LDPID			15
+#define QM_OAM_PDPID			12
+#define QM_FE_WAN_LDPID			24
+#define QM_FE_WAN_PDPID			12
+#define QM_FE_LAN_LDPID			25
+#define QM_FE_LAN_PDPID			13
+#define QM_FE_MC_LDPID			0x1b
+#define QM_FE_MC_PDPID			11
 #define QM_RESET_BIT			BIT(5)
-#define QM_EPP_WRITE_MASK		GENMASK(23, 0)
 #define QM_CMD_EQ			GENMASK(3, 0)
 #define QM_CMD_VALID			(BIT(4) | BIT(6))
 #define QM_CMD_L4_CSUM_ERR		BIT(5)
@@ -1027,6 +1034,31 @@ static int rtl_ni_qm_pon_map(struct rtl9617c_ni *ni)
 	return 0;
 }
 
+static int rtl_ni_qm_static_port_maps(struct rtl9617c_ni *ni)
+{
+	static const struct {
+		u32 ldpid;
+		u32 pdpid;
+	} maps[] = {
+		{ QM_OAM_LDPID, QM_OAM_PDPID },
+		{ QM_FE_WAN_LDPID, QM_FE_WAN_PDPID },
+		{ QM_FE_LAN_LDPID, QM_FE_LAN_PDPID },
+		{ QM_FE_MC_LDPID, QM_FE_MC_PDPID },
+	};
+	unsigned int i, flags;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(maps); i++) {
+		for (flags = 0; flags < 256; flags += 64) {
+			ret = rtl_ni_qm_port_map(ni, flags | maps[i].ldpid,
+						 maps[i].pdpid);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
 static int rtl_ni_qm_push(struct rtl9617c_ni *ni, unsigned int cpu, u32 addr,
 			  unsigned int eq)
 {
@@ -1605,20 +1637,17 @@ static int rtl_ni_qm_lan_dq_alloc(struct rtl9617c_ni *ni)
 	if (resource_size(&region) < size ||
 	    upper_32_bits(region.start + size - 1))
 		return -ENOSPC;
+	if (region.start & ~QM_CMD_ADDR)
+		return -EINVAL;
 
-	qm->lan_dq = memremap(region.start, size, MEMREMAP_WB);
-	if (!qm->lan_dq)
-		return -ENOMEM;
-
-	qm->lan_dq_dma = dma_map_single(ni->dev, qm->lan_dq, size,
-					DMA_BIDIRECTIONAL);
+	qm->lan_dq_dma = dma_map_resource(ni->dev, region.start, size,
+					  DMA_BIDIRECTIONAL, 0);
 	if (dma_mapping_error(ni->dev, qm->lan_dq_dma) ||
 	    upper_32_bits(qm->lan_dq_dma)) {
 		if (!dma_mapping_error(ni->dev, qm->lan_dq_dma))
-			dma_unmap_single(ni->dev, qm->lan_dq_dma, size,
-					 DMA_BIDIRECTIONAL);
-		memunmap(qm->lan_dq);
-		qm->lan_dq = NULL;
+			dma_unmap_resource(ni->dev, qm->lan_dq_dma, size,
+					   DMA_BIDIRECTIONAL, 0);
+		qm->lan_dq_dma = 0;
 		return -EFAULT;
 	}
 
@@ -1631,12 +1660,10 @@ static void rtl_ni_qm_lan_dq_free(struct rtl9617c_ni *ni)
 {
 	struct rtl_ni_qm *qm = &ni->qm;
 
-	if (!qm->lan_dq)
+	if (!qm->lan_dq_bufs)
 		return;
-	dma_unmap_single(ni->dev, qm->lan_dq_dma, qm->lan_dq_size,
-			 DMA_BIDIRECTIONAL);
-	memunmap(qm->lan_dq);
-	qm->lan_dq = NULL;
+	dma_unmap_resource(ni->dev, qm->lan_dq_dma, qm->lan_dq_size,
+			   DMA_BIDIRECTIONAL, 0);
 	qm->lan_dq_dma = 0;
 	qm->lan_dq_size = 0;
 	qm->lan_dq_bufs = 0;
@@ -1924,9 +1951,6 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	}
 	rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_RDPTR(0));
 	rtl_ni_qm_axi_reorder(ni);
-	if (qm->lan_dq_bufs)
-		dma_sync_single_for_device(ni->dev, qm->lan_dq_dma,
-					   qm->lan_dq_size, DMA_BIDIRECTIONAL);
 
 	for (i = 0; i < 16; i++) {
 		rtl_ni_write(ni, RTL_QM_EQ_CFG0(i), 0);
@@ -2089,6 +2113,9 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	ret = rtl_ni_qm_pon_map(ni);
 	if (ret)
 		goto err_drain;
+	ret = rtl_ni_qm_static_port_maps(ni);
+	if (ret)
+		goto err_drain;
 	ret = rtl_ni_qm_tx_deepq_apply(ni, READ_ONCE(rtl_ni_tx_deepq));
 	if (ret)
 		goto err_drain;
@@ -2231,14 +2258,17 @@ static void rtl_ni_qm_retire_flush(struct rtl_ni_rxq *rxq, unsigned int voq)
 {
 	unsigned int voq_id = rxq->id * RTL_NI_QM_VOQS + voq;
 
-	dma_wmb();
+	dma_mb();
 	rtl_ni_io_write_relaxed(rxq->ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id),
 				rxq->read[voq]);
+	rtl_ni_io_read(rxq->ni, RTL_QM_CPUEPP_FIFO_RDPTR(voq_id));
 }
 
-static void rtl_ni_qm_retire(struct rtl_ni_rxq *rxq, unsigned int voq, u32 cmd,
-			     bool refill, unsigned int *retired)
+static void rtl_ni_qm_retire(struct rtl_ni_rxq *rxq, unsigned int voq,
+			     void *entry, u32 cmd, bool refill,
+			     unsigned int *retired)
 {
+	WRITE_ONCE(*(__le64 *)entry, 0);
 	rxq->read[voq] = (rxq->read[voq] + RTL_NI_QM_CMD_SIZE) & QM_RING_ADDR_MASK;
 	if (!(++(*retired) & 15))
 		rtl_ni_qm_retire_flush(rxq, voq);
@@ -2323,7 +2353,8 @@ static void rtl_ni_qm_deliver(struct rtl_ni_rxq *rxq, struct sk_buff *skb,
 int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 {
 	struct rtl9617c_ni *ni = rxq->ni;
-	bool csum = rtl_ni_io_read(ni, RTL_FE_CAM_DATA_AUX) & RTL_FE_CAM_AUX_L4_CSUM;
+	bool csum = rtl_ni_io_read(ni, RTL_FE_PP_SPCL_PKT_DET_CFG) &
+		    RTL_FE_PP_SPCL_L4_CSUM_CHK_EN;
 	bool zc_en = READ_ONCE(rtl_ni_rx_zerocopy);
 	bool ace = READ_ONCE(rtl_ni_ace_rx);
 	u32 status_shift = rxq->id * RTL_NI_QM_VOQS;
@@ -2349,7 +2380,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			continue;
 		voq_id = status_shift + voq;
 		wr = rtl_ni_io_read(ni, RTL_QM_CPUEPP_FIFO_WRPTR(voq_id)) &
-		     QM_EPP_WRITE_MASK;
+		     QM_RING_ADDR_MASK;
 		dma_rmb();
 		full = rxq->read[voq] == wr;
 
@@ -2367,6 +2398,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 
 			full = false;
 			desc = le64_to_cpu(READ_ONCE(*(const __le64 *)entry));
+			if (!desc)
+				break;
 			cmd = lower_32_bits(desc);
 			length_word = upper_32_bits(desc);
 			eq = FIELD_GET(QM_CMD_EQ, cmd);
@@ -2380,7 +2413,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 			slot_idx = rtl_ni_qm_slot_lookup(rxq->rx_slots, dma);
 			if (slot_idx < 0 || eq_slot < 0) {
 				atomic_long_inc(&ni->rx_errors);
-				rtl_ni_qm_retire(rxq, voq, cmd, false, &retired);
+				rtl_ni_qm_retire(rxq, voq, entry, cmd,
+						 false, &retired);
 				continue;
 			}
 
@@ -2409,7 +2443,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 						dma_sync_single_for_device(ni->dev,
 									   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 									   64, DMA_FROM_DEVICE);
-					rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
+					rtl_ni_qm_retire(rxq, voq, entry,
+							 cmd, true, &retired);
 					continue;
 				}
 				len = payload;
@@ -2428,7 +2463,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 					dma_sync_single_for_device(ni->dev,
 								   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 								   64, DMA_FROM_DEVICE);
-				rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
+				rtl_ni_qm_retire(rxq, voq, entry, cmd,
+						 true, &retired);
 				continue;
 			}
 
@@ -2476,7 +2512,9 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 						new_cmd = (lower_32_bits(new_dma) &
 							   QM_CMD_ADDR) |
 							  FIELD_PREP(QM_CMD_EQ, eq);
-						rtl_ni_qm_retire(rxq, voq, new_cmd, true,
+						rtl_ni_qm_retire(rxq, voq,
+								 entry, new_cmd,
+								 true,
 								 &retired);
 						zc_pkts++;
 						rtl_ni_qm_deliver(rxq, skb, cmd,
@@ -2496,7 +2534,8 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 									   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 									   sync_len,
 									   DMA_FROM_DEVICE);
-					rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
+					rtl_ni_qm_retire(rxq, voq, entry,
+							 cmd, true, &retired);
 					continue;
 				}
 				fb_pkts++;
@@ -2514,7 +2553,7 @@ int rtl_ni_qm_poll(struct rtl_ni_rxq *rxq, int budget)
 				dma_sync_single_for_device(ni->dev,
 							   (dma_addr_t)dma + RTL_NI_QM_HEADROOM,
 							   sync_len, DMA_FROM_DEVICE);
-			rtl_ni_qm_retire(rxq, voq, cmd, true, &retired);
+			rtl_ni_qm_retire(rxq, voq, entry, cmd, true, &retired);
 			if (likely(skb))
 				rtl_ni_qm_deliver(rxq, skb, cmd, h0, h1, csum,
 						  wifi_id, wifi_forwarded,

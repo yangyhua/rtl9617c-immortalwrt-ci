@@ -26,7 +26,7 @@ ssize_t rtl_pon_mpcp_state(struct rtl9617c_pon *pon, char *buf)
 		pon->registered, pon->waiting, pon->registration_attempts, pon->registration_events,
 		pon->mpcp_irq_count, pon->register_frames, readl(pon->mac + MPCP_CFG0),
 		readl(pon->mac + MPCP_CFG), readl(pon->mac + SYNC_TIME),
-		readl(pon->mac + TIMEOUT_THRESHOLD), readl(pon->mac + REGISTER_TIMEOUT),
+		readl(pon->mac + TIMEOUT_THRESHOLD), readl(pon->mac + MPCP_DIS_PEND_TIME_THRED),
 		readl(pon->mac + LASER_TIME), readl(pon->mac + LLID_MAPPING),
 		readl(pon->mac + MPCP_INIT), readl(pon->mac + MPCP_START),
 		pon->backoff.register_flag, pon->backoff.nacks,

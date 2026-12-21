@@ -33,6 +33,7 @@
 
 		lan_deepq: lan-deepq@c000000 {
 			reg = <0 0x0c000000 0 0x01500000>;
+			no-map;
 		};
 		tz-smc@eeff000 {
 			reg = <0 0x0eeff000 0 0x1000>;
@@ -214,7 +215,7 @@
 			label = "lan1";
 			phy-mode = "2500base-x";
 			phy-handle = <&phy_2p5g>;
-			phys = <&serdes>;
+			phys = <&serdes_p6>;
 		};
 	};
 };
@@ -351,7 +352,7 @@
 	tx-disable-gpios = <&gpio_bank0 15 GPIO_ACTIVE_HIGH>;
 	realtek,burst-polarity = <0>;
 	realtek,los-invert = <0>;
-	realtek,uni-ports = /bits/ 8 <3 2 1 0>;
+	realtek,uni-ports = /bits/ 8 <6 1 2 3>;
 };
 
 &qspi {

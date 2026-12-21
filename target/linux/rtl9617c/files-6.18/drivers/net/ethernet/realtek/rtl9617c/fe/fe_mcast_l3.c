@@ -508,7 +508,8 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 
 	snooping = br_multicast_enabled(brdev);
 	if (snooping) {
-		if (!rtl_fe_mcast_lookup_ports(fe, brdev->ifindex, dmac, 0,
+		if (!rtl_fe_mcast_lookup_ports(fe, dev_net(brdev),
+					       brdev->ifindex, dmac, 0,
 					       mdb_ports, &blocked))
 			return false;
 		if (blocked)
@@ -529,10 +530,6 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 		p = real ? rtl_fe_port_find(fe, real) : NULL;
 
 		if (snooping) {
-			/* Non-NI MDB memberships are already rejected via
-			 * blocked/non_hw_users above; skip non-NI ports that
-			 * did not join this group.
-			 */
 			if (!p)
 				continue;
 			if (!rtl_fe_mcast_l3_port_test(mdb_ports, p->source))

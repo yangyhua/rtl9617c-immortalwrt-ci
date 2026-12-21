@@ -160,38 +160,24 @@ static int rtl_ni_port_set_interface(struct rtl9617c_ni_port *port,
 				     phy_interface_t interface)
 {
 	struct rtl9617c_ni *ni = port->ni;
-	int ret;
 
 	if (!port->serdes || port->interface == interface)
 		return 0;
 
 	mutex_lock(&ni->lock);
-	ret = rtl_ni_port_serdes_apply(port, interface);
-	if (!ret) {
-		port->interface = interface;
-		if (port->id == RTL_NI_PORT_P6) {
-			rtl_ni_p6_mac_config(ni);
-			rtl_ni_p6_iface_select(ni);
-		}
-	}
+	port->interface = interface;
 	mutex_unlock(&ni->lock);
-	return ret;
+	return 0;
 }
 
 static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 {
 	struct rtl9617c_ni *ni = port->ni;
+	bool xge = port->id == RTL_NI_PORT_P6;
 	int ret;
 
 	if (!port->serdes)
 		return;
-
-	if (port->id != RTL_NI_PORT_P6) {
-		ret = phy_set_speed(port->serdes, speed);
-		if (!ret)
-			port->serdes_speed = speed;
-		return;
-	}
 
 	mutex_lock(&ni->lock);
 	if (port->serdes_speed == speed) {
@@ -199,9 +185,11 @@ static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 		return;
 	}
 
-	rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
-	udelay(1);
-	rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
+	if (xge) {
+		rtl_ni_reset_rmw(ni, 0, GLB_RESET_QXGMII);
+		udelay(1);
+		rtl_ni_reset_rmw(ni, GLB_RESET_QXGMII, 0);
+	}
 
 	ret = phy_set_speed(port->serdes, speed);
 	if (ret) {
@@ -213,8 +201,10 @@ static void rtl_ni_port_set_speed(struct rtl9617c_ni_port *port, int speed)
 	}
 
 	port->serdes_speed = speed;
-	rtl_ni_p6_mac_config(ni);
-	rtl_ni_p6_iface_select(ni);
+	if (xge) {
+		rtl_ni_p6_mac_config(ni);
+		rtl_ni_p6_iface_select(ni);
+	}
 	mutex_unlock(&ni->lock);
 }
 
@@ -287,6 +277,9 @@ static struct rtl9617c_ni_port *rtl_ni_config_to_port(struct phylink_config *con
 
 static void rtl_ni_port_set_mac(struct rtl9617c_ni_port *port)
 {
+	if (!rtl_ni_is_ge(port->id))
+		return;
+
 	rtl_ni_rmw(port->ni, RTL_NI_PORT_STATIC(port->id), PORT_STATIC_MAC,
 		   FIELD_PREP(PORT_STATIC_MAC, port->dev->dev_addr[ETH_ALEN - 1]));
 }
@@ -311,7 +304,6 @@ static void rtl_ni_port_set_pause(struct rtl9617c_ni_port *port,
 	rtl_ni_rmw(ni, RTL_L2TE_FC_CTRL(port->id),
 		   L2TE_FC_RX_EN | L2TE_FC_TX_EN, l2te_fc);
 	rtl_ni_port_fc_ext_set(port, tx_pause, rx_pause);
-	rtl_ni_eee_sync_link(port);
 
 	if (rtl_ni_is_ge(port->id)) {
 		rtl_ni_rmw(ni, RTL_NI_PORT_RX(port->id), PORT_RX_FLOW_DISABLE,
@@ -590,16 +582,9 @@ static int rtl_ni_port_open(struct net_device *dev)
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
 	int ret;
 
-	if (rtl_ni_is_ge(port->id) || port->id == RTL_NI_PORT_P6) {
-		dev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
-		dev->features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
-	}
-
 	ret = rtl_ni_open(dev);
-	if (!ret) {
-		rtl_ni_fc_ext_init(port->ni);
+	if (!ret)
 		rtl_ni_l2fe_register_ni(port->ni);
-	}
 
 	return ret;
 }
@@ -975,6 +960,10 @@ static int rtl_ni_port_create(struct rtl9617c_ni *ni, struct device_node *np)
 	if (rtl_ni_is_ge(id))
 		dev->hw_features |= NETIF_F_LOOPBACK;
 	dev->features |= NETIF_F_RXCSUM;
+	if (rtl_ni_is_ge(id) || id == RTL_NI_PORT_P6) {
+		dev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
+		dev->features |= NETIF_F_HW_TC | NETIF_F_HW_VLAN_CTAG_FILTER;
+	}
 	rtl_ni_port_offload(dev);
 	ret = rtl_ni_port_mac_probe(port);
 	if (ret)

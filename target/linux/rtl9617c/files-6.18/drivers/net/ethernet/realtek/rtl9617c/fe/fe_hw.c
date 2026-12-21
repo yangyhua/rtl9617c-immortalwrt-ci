@@ -596,7 +596,7 @@ int rtl_fe_mask_read(struct rtl_fe *fe, unsigned int index,
 
 void rtl_fe_dma_tables(struct rtl_fe *fe, u32 address, u32 address_high)
 {
-	rtl_fe_write(fe, RTL_FE_HASH_ENABLE, 0);
+	rtl_fe_write(fe, RTL_FE_HS_CACHE_MISC, 0);
 	rtl_fe_write(fe, RTL_FE_HASH_BASE_HIGH, address_high);
 	rtl_fe_write(fe, RTL_FE_HASH_BASE_LOW, address);
 	rtl_fe_write(fe, RTL_FE_ACTION_BASE_HIGH, address_high);
@@ -624,7 +624,7 @@ void rtl_fe_cache_start(struct rtl_fe *fe)
 	rtl_fe_write(fe, RTL_FE_CACHE_CFG, 0);
 	rtl_fe_write(fe, RTL_FE_KEY_MASK_0, ~0U);
 	rtl_fe_write(fe, RTL_FE_KEY_MASK_1, ~0U);
-	rtl_fe_write(fe, RTL_FE_HASH_ENABLE, 0xa0000000);
+	rtl_fe_write(fe, RTL_FE_HS_CACHE_MISC, 0xa0000000);
 }
 
 static unsigned int rtl_fe_age_reg(unsigned int index)

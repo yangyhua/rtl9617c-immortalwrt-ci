@@ -186,7 +186,8 @@ int rtl_pon_epon_key(struct rtl9617c_pon *pon, const u8 *data, size_t count)
 		ret = -EINVAL;
 		goto unlock;
 	}
-	if (!pon->mac_prepared || !pon->mpcp_enabled || !(pon->registered & BIT(channel))) {
+	if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon) ||
+	    !pon->mpcp_enabled || !(pon->registered & BIT(channel))) {
 		ret = -EAGAIN;
 		goto unlock;
 	}

@@ -13,7 +13,6 @@ struct rtl_oam_port {
 	unsigned int llid;
 	bool control;
 	bool mac_configured;
-	u32 tbf_handle;
 	u32 ets_handle;
 	u32 ets_parent;
 };
@@ -27,8 +26,8 @@ struct rtl_oam_port {
 #define TX_1G 0x0834
 #define MAX_PACKET_1G 0x0838
 #define RX_1G 0x088c
-#define RTT_RX 0x0f08
-#define RTT_TX 0x0f0c
+#define RTT_10G_RX 0x0f08
+#define RTT_10G_TX 0x0f0c
 #define TX_XG 0x1004
 #define RX_XG 0x10b4
 #define RX_LOCALTIME 0x10bc
@@ -62,7 +61,7 @@ struct rtl_oam_port {
 #define MPCP_10G 0x202c
 #define LASER_TIME 0x203c
 #define TIMEOUT_THRESHOLD 0x204c
-#define REGISTER_TIMEOUT 0x2050
+#define MPCP_DIS_PEND_TIME_THRED 0x2050
 #define SYNC_TIME 0x20d0
 #define OFFLINE 0x20e0
 #define MPCP_EVENT_MASK (BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(6) | BIT(14))

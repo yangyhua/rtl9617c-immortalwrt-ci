@@ -77,11 +77,11 @@ index c59089a..59a1783 100644
 +int rtl8221b_hisgmii_get_features(struct phy_device *phydev);
 +int rtl8221b_hisgmii_read_status(struct phy_device *phydev);
 +int rtl8221b_led_brightness_set(struct phy_device *phydev, u8 index,
-+					enum led_brightness value);
++				enum led_brightness value);
 +int rtl8221b_led_hw_control_set(struct phy_device *phydev, u8 index,
-+					unsigned long rules);
++				unsigned long rules);
 +int rtl8221b_led_polarity_set(struct phy_device *phydev, int index,
-+				      unsigned long modes);
++			      unsigned long modes);
 +#endif
 +
  #endif /* REALTEK_H */
@@ -267,7 +267,7 @@ index c461ccc..c5c718b 100644
  {
  	int ret = genphy_c45_pma_resume(phydev);
  
-@@ -3812,6 +3865,24 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
+@@ -3812,6 +3865,28 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
  }
  
  static struct phy_driver realtek_drvs[] = {
@@ -280,6 +280,10 @@ index c461ccc..c5c718b 100644
 +		.config_init	= rtl8221b_hisgmii_config_init,
 +		.config_aneg	= rtl822x_c45_config_aneg,
 +		.read_status	= rtl8221b_hisgmii_read_status,
++		.read_page	= rtl821x_read_page,
++		.write_page	= rtl821x_write_page,
++		.read_mmd	= rtl822xb_read_mmd,
++		.write_mmd	= rtl822xb_write_mmd,
 +		.suspend	= genphy_c45_pma_suspend,
 +		.resume		= rtlgen_c45_resume,
 +		.led_brightness_set = rtl8221b_led_brightness_set,

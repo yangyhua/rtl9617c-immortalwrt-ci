@@ -17,26 +17,26 @@
 #define TAURUS_GLOBAL_BASE		0xf4320000UL
 #define TAURUS_GLOBAL_SIZE		0x1000UL
 
-#define TAURUS_SDS_CTRL			0x00
-#define TAURUS_SDS_CTRL_HOLD		BIT(0)
-#define TAURUS_SDS_IFACE		0x04
-#define TAURUS_SDS_IFACE_SEL		GENMASK(4, 0)
-#define TAURUS_SDS_IFACE_SGMII		0x02
-#define TAURUS_SDS_IFACE_2500BASEX	0x12
-#define TAURUS_SDS_LANE_MODE(n)		(0x08 + (n) * 4)
-#define TAURUS_SDS_LANE_MODE_WORD	GENMASK(16, 0)
+#define TAURUS_SDS_RESET		0x00
+#define TAURUS_SDS_RESET_DP		BIT(0)
+#define TAURUS_SDS_MODE			0x04
+#define TAURUS_SDS_MODE_SEL		GENMASK(4, 0)
+#define TAURUS_SDS_MODE_SEL_SGMII	0x02
+#define TAURUS_SDS_MODE_SEL_2500BASEX	0x12
+#define TAURUS_SDS_CH_ABILITY(n)	(0x08 + (n) * 4)
+#define TAURUS_SDS_CH_ABILITY_MASK	GENMASK(16, 0)
 #define TAURUS_SDS_MISC			0x18
-#define TAURUS_SDS_MISC_FORCE_AN	BIT(1)
+#define TAURUS_SDS_MISC_CFG_FB_ON	BIT(1)
 #define TAURUS_SDS_LANES		4
-#define TAURUS_SDS_MODE_SGMII_10	0x4cf4
-#define TAURUS_SDS_MODE_SGMII_100	0x4cf5
-#define TAURUS_SDS_MODE_SGMII_1000	0x4cf6
-#define TAURUS_SDS_MODE_2500BASEX	0x5cf5
-#define TAURUS_SDS_STAT34		0x34
+#define TAURUS_SDS_ABILITY_SGMII_10	0x4cf4
+#define TAURUS_SDS_ABILITY_SGMII_100	0x4cf5
+#define TAURUS_SDS_ABILITY_SGMII_1000	0x4cf6
+#define TAURUS_SDS_ABILITY_2500BASEX	0x5cf5
+#define TAURUS_SDS_IF_STATUS		0x34
 #define TAURUS_SDS_IND_CMD		0x4c
-#define TAURUS_SDS_IND_CMD_BUSY		BIT(31)
+#define TAURUS_SDS_IND_CMD_ACCESS	BIT(31)
 #define TAURUS_SDS_IND_CMD_WRITE	BIT(30)
-#define TAURUS_SDS_IND_CMD_ADDR		GENMASK(10, 0)
+#define TAURUS_SDS_IND_CMD_ADDR		GENMASK(15, 0)
 #define TAURUS_SDS_IND_DATA		0x50
 #define TAURUS_SDS_IND_RDATA		0x54
 #define TAURUS_SDS_STATUS		0x58
@@ -54,26 +54,35 @@
 #define TAURUS_SDS_PAGE_REGS		32
 #define TAURUS_SDS_WRITE_DELAY_US	10
 #define TAURUS_SDS_CLK_POLL_US		(10 * USEC_PER_MSEC)
-#define TAURUS_SDS_CLK_TIMEOUT_US	(15010 * USEC_PER_MSEC)
+#define TAURUS_SDS_CLK_TIMEOUT_US	(1500 * USEC_PER_MSEC)
 #define TAURUS_SDS_SETTLE_MS		400
 
-#define TAURUS_LANE_CTRL_RATE		GENMASK(26, 24)
-#define TAURUS_LANE_CTRL_RATE_2500	BIT(26)
-#define TAURUS_LANE_CTRL_RATE_1000	BIT(25)
-#define TAURUS_LANE_CTRL_ENABLE		BIT(25)
-#define TAURUS_LANE_CTRL_DISABLE	BIT(26)
-#define TAURUS_LANE_CTRL_MISC		0x0c
-#define TAURUS_LANE_CTRL_MISC_INIT	0x30
-#define TAURUS_LANE_CTRL_PCS		0x10
-#define TAURUS_LANE_CTRL_PCS_INIT	0x34200248
-#define TAURUS_LANE_PCS_RATE		GENMASK(6, 2)
+#define TAURUS_LANE_CTRL_PCIE_USB3_SEL	BIT(24)
+#define TAURUS_LANE_CTRL_SGMII_SEL	GENMASK(26, 25)
+#define TAURUS_LANE_CTRL_SGMII_1G	FIELD_PREP(TAURUS_LANE_CTRL_SGMII_SEL, 1)
+#define TAURUS_LANE_CTRL_SGMII_2500	FIELD_PREP(TAURUS_LANE_CTRL_SGMII_SEL, 2)
+#define TAURUS_LANE_SGMII_MISC		0x0c
+#define TAURUS_LANE_SGMII_MISC_INIT	0x30
+#define TAURUS_LANE_SGMII_PCS		0x10
+#define TAURUS_LANE_SGMII_PCS_INIT	0x34200248
+#define TAURUS_LANE_PCS_SDS_MODE	GENMASK(6, 2)
 #define TAURUS_LANE_PCS_ABILITY		GENMASK(25, 9)
 #define TAURUS_LANE_PCS_SPEED		GENMASK(28, 26)
-#define TAURUS_LANE_PCS_2500		BIT(29)
-#define TAURUS_LANE_RESET_RX		BIT(5)
-#define TAURUS_LANE_RESET_TX		BIT(8)
-#define TAURUS_LANE_POWER_ON		0xc0080000
-#define TAURUS_LANE_POWER_OFF		0x6020
+#define TAURUS_LANE_PCS_SPDUP_INI	BIT(29)
+#define TAURUS_LANE_RESET_DPHY_SGMII	BIT(5)
+#define TAURUS_LANE_RESET_SGMII		BIT(8)
+#define TAURUS_LANE_POWER_S3_ISOLATE	BIT(5)
+#define TAURUS_LANE_POWER_S3_USB3	BIT(13)
+#define TAURUS_LANE_POWER_S3_PCIE2	BIT(14)
+#define TAURUS_LANE_POWER_S3_ISO_ANA_B	BIT(19)
+#define TAURUS_LANE_POWER_S3_CA09PC_EN	BIT(30)
+#define TAURUS_LANE_POWER_S3_CA33PC_EN	BIT(31)
+#define TAURUS_LANE_POWER_S3_ON		(TAURUS_LANE_POWER_S3_CA33PC_EN | \
+					 TAURUS_LANE_POWER_S3_CA09PC_EN | \
+					 TAURUS_LANE_POWER_S3_ISO_ANA_B)
+#define TAURUS_LANE_POWER_S3_CLR	(TAURUS_LANE_POWER_S3_PCIE2 | \
+					 TAURUS_LANE_POWER_S3_USB3 | \
+					 TAURUS_LANE_POWER_S3_ISOLATE)
 #define TAURUS_LANE_TX_CTRL		0x1c
 #define TAURUS_LANE_TX_IDLE		0x5359
 #define TAURUS_LANE_ANALOG_BANK_1000	0x200
@@ -92,8 +101,8 @@ struct taurus_lane_reg {
 
 struct taurus_serdes_mode {
 	phy_interface_t interface;
-	u32 mode;
-	u32 iface;
+	u32 ability;
+	u32 sds_mode;
 	int speed;
 	const struct taurus_sds_page *pages;
 	unsigned int num_pages;
@@ -264,32 +273,32 @@ static const struct taurus_lane_reg taurus_lane_2500[] = {
 static const struct taurus_serdes_mode taurus_serdes_modes[] = {
 	{
 		.interface = PHY_INTERFACE_MODE_SGMII,
-		.mode = TAURUS_SDS_MODE_SGMII_1000,
-		.iface = TAURUS_SDS_IFACE_SGMII,
+		.ability = TAURUS_SDS_ABILITY_SGMII_1000,
+		.sds_mode = TAURUS_SDS_MODE_SEL_SGMII,
 		.speed = SPEED_1000,
 		.pages = taurus_sds_sgmii,
 		.num_pages = ARRAY_SIZE(taurus_sds_sgmii),
 	},
 	{
 		.interface = PHY_INTERFACE_MODE_SGMII,
-		.mode = TAURUS_SDS_MODE_SGMII_100,
-		.iface = TAURUS_SDS_IFACE_SGMII,
+		.ability = TAURUS_SDS_ABILITY_SGMII_100,
+		.sds_mode = TAURUS_SDS_MODE_SEL_SGMII,
 		.speed = SPEED_100,
 		.pages = taurus_sds_sgmii,
 		.num_pages = ARRAY_SIZE(taurus_sds_sgmii),
 	},
 	{
 		.interface = PHY_INTERFACE_MODE_SGMII,
-		.mode = TAURUS_SDS_MODE_SGMII_10,
-		.iface = TAURUS_SDS_IFACE_SGMII,
+		.ability = TAURUS_SDS_ABILITY_SGMII_10,
+		.sds_mode = TAURUS_SDS_MODE_SEL_SGMII,
 		.speed = SPEED_10,
 		.pages = taurus_sds_sgmii,
 		.num_pages = ARRAY_SIZE(taurus_sds_sgmii),
 	},
 	{
 		.interface = PHY_INTERFACE_MODE_2500BASEX,
-		.mode = TAURUS_SDS_MODE_2500BASEX,
-		.iface = TAURUS_SDS_IFACE_2500BASEX,
+		.ability = TAURUS_SDS_ABILITY_2500BASEX,
+		.sds_mode = TAURUS_SDS_MODE_SEL_2500BASEX,
 		.speed = SPEED_2500,
 		.pages = taurus_sds_2500basex,
 		.num_pages = ARRAY_SIZE(taurus_sds_2500basex),
@@ -303,7 +312,7 @@ static void taurus_sds_rmw(void __iomem *reg, u32 mask, u32 val)
 
 static u16 taurus_sds_read(struct taurus_serdes *serdes, u32 addr)
 {
-	writel(TAURUS_SDS_IND_CMD_BUSY |
+	writel(TAURUS_SDS_IND_CMD_ACCESS |
 	       FIELD_PREP(TAURUS_SDS_IND_CMD_ADDR, addr),
 	       serdes->sds + TAURUS_SDS_IND_CMD);
 	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
@@ -314,7 +323,7 @@ static void taurus_sds_write(struct taurus_serdes *serdes, u32 addr, u16 val)
 {
 	writel(val, serdes->sds + TAURUS_SDS_IND_DATA);
 	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
-	writel(TAURUS_SDS_IND_CMD_BUSY | TAURUS_SDS_IND_CMD_WRITE |
+	writel(TAURUS_SDS_IND_CMD_ACCESS | TAURUS_SDS_IND_CMD_WRITE |
 	       FIELD_PREP(TAURUS_SDS_IND_CMD_ADDR, addr),
 	       serdes->sds + TAURUS_SDS_IND_CMD);
 	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
@@ -348,27 +357,27 @@ static int taurus_sds_configure(struct taurus_serdes *serdes,
 	u32 val;
 	int ret;
 
-	taurus_sds_rmw(serdes->sds + TAURUS_SDS_CTRL, 0, TAURUS_SDS_CTRL_HOLD);
-	taurus_sds_rmw(serdes->sds + TAURUS_SDS_IFACE, 0, TAURUS_SDS_IFACE_SEL);
+	taurus_sds_rmw(serdes->sds + TAURUS_SDS_RESET, 0, TAURUS_SDS_RESET_DP);
+	taurus_sds_rmw(serdes->sds + TAURUS_SDS_MODE, 0, TAURUS_SDS_MODE_SEL);
 	usleep_range(1000, 2000);
-	taurus_sds_rmw(serdes->sds + TAURUS_SDS_IFACE, TAURUS_SDS_IFACE_SEL,
-		       mode->iface);
+	taurus_sds_rmw(serdes->sds + TAURUS_SDS_MODE, TAURUS_SDS_MODE_SEL,
+		       mode->sds_mode);
 	for (lane = 0; lane < TAURUS_SDS_LANES; lane++)
-		taurus_sds_rmw(serdes->sds + TAURUS_SDS_LANE_MODE(lane),
-			       TAURUS_SDS_LANE_MODE_WORD, mode->mode);
+		taurus_sds_rmw(serdes->sds + TAURUS_SDS_CH_ABILITY(lane),
+			       TAURUS_SDS_CH_ABILITY_MASK, mode->ability);
 	if (cane_fpga && serdes->p6_fpga_mode == TAURUS_P6_FPGA_CANE)
 		taurus_sds_rmw(serdes->sds + TAURUS_SDS_MISC,
-			       TAURUS_SDS_MISC_FORCE_AN, 0);
+			       TAURUS_SDS_MISC_CFG_FB_ON, 0);
 
 	writel(TAURUS_SDS_PMA_CTRL_INIT, serdes->sds + TAURUS_SDS_IND_DATA);
-	writel(TAURUS_SDS_IND_CMD_BUSY | TAURUS_SDS_IND_CMD_WRITE | pma_addr,
+	writel(TAURUS_SDS_IND_CMD_ACCESS | TAURUS_SDS_IND_CMD_WRITE | pma_addr,
 	       serdes->sds + TAURUS_SDS_IND_CMD);
 	usleep_range(1000, 2000);
 
 	taurus_sds_write_pages(serdes, common, num_common);
 	taurus_sds_write_pages(serdes, mode->pages, mode->num_pages);
 
-	taurus_sds_rmw(serdes->sds + TAURUS_SDS_CTRL, TAURUS_SDS_CTRL_HOLD, 0);
+	taurus_sds_rmw(serdes->sds + TAURUS_SDS_RESET, TAURUS_SDS_RESET_DP, 0);
 	ret = readl_poll_timeout(serdes->sds + TAURUS_SDS_STATUS, val,
 				 val & TAURUS_SDS_STATUS_CLK_READY,
 				 TAURUS_SDS_CLK_POLL_US,
@@ -384,37 +393,37 @@ static int taurus_sds_configure(struct taurus_serdes *serdes,
 
 static u32 taurus_lane_pcs(u32 old, int speed)
 {
-	u32 code, ability, rate;
+	u32 code, ability, sds_mode;
 
 	switch (speed) {
 	case SPEED_2500:
 		code = 5;
 		ability = 0x1001;
-		rate = 0x12;
+		sds_mode = 0x12;
 		break;
 	case SPEED_1000:
 		code = 2;
 		ability = 0x14000 | code;
-		rate = 2;
+		sds_mode = 2;
 		break;
 	case SPEED_100:
 		code = 1;
 		ability = 0x14000 | code;
-		rate = 2;
+		sds_mode = 2;
 		break;
 	default:
 		code = 0;
 		ability = 0x14000;
-		rate = 2;
+		sds_mode = 2;
 		break;
 	}
 
-	old &= ~(TAURUS_LANE_PCS_RATE | TAURUS_LANE_PCS_ABILITY |
+	old &= ~(TAURUS_LANE_PCS_SDS_MODE | TAURUS_LANE_PCS_ABILITY |
 		 TAURUS_LANE_PCS_SPEED);
-	return old | FIELD_PREP(TAURUS_LANE_PCS_RATE, rate) |
+	return old | FIELD_PREP(TAURUS_LANE_PCS_SDS_MODE, sds_mode) |
 	       FIELD_PREP(TAURUS_LANE_PCS_ABILITY, ability) |
 	       FIELD_PREP(TAURUS_LANE_PCS_SPEED, code) |
-	       (speed == SPEED_2500 ? TAURUS_LANE_PCS_2500 : 0);
+	       (speed == SPEED_2500 ? TAURUS_LANE_PCS_SPDUP_INI : 0);
 }
 
 static void taurus_glb_rmw(struct taurus_serdes *serdes, u32 off,
@@ -451,26 +460,29 @@ static void taurus_lane_rate(struct taurus_serdes *serdes, int speed)
 	}
 
 	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
-		       TAURUS_LANE_CTRL_RATE, 0);
+		       TAURUS_LANE_CTRL_SGMII_SEL |
+		       TAURUS_LANE_CTRL_PCIE_USB3_SEL, 0);
 	taurus_glb_rmw(serdes, serdes->reset_off, serdes->reset,
-		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX,
-		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX);
+		       TAURUS_LANE_RESET_DPHY_SGMII | TAURUS_LANE_RESET_SGMII,
+		       TAURUS_LANE_RESET_DPHY_SGMII | TAURUS_LANE_RESET_SGMII);
 	usleep_range(10, 20);
 	taurus_glb_rmw(serdes, serdes->reset_off, serdes->reset,
-		       TAURUS_LANE_RESET_RX | TAURUS_LANE_RESET_TX, 0);
+		       TAURUS_LANE_RESET_DPHY_SGMII | TAURUS_LANE_RESET_SGMII,
+		       0);
 	usleep_range(10, 20);
 	for (i = 0; i < count; i++)
 		taurus_sds_rmw(serdes->analog + bank + regs[i].offset,
 			       regs[i].mask, regs[i].val);
 	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
-		       TAURUS_LANE_CTRL_RATE,
-		       speed == SPEED_2500 ? TAURUS_LANE_CTRL_RATE_2500 :
-					     TAURUS_LANE_CTRL_RATE_1000);
-	taurus_glb_rmw(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_PCS,
-		       serdes->ctrl + TAURUS_LANE_CTRL_PCS,
-		       TAURUS_LANE_PCS_RATE | TAURUS_LANE_PCS_ABILITY |
+		       TAURUS_LANE_CTRL_SGMII_SEL |
+		       TAURUS_LANE_CTRL_PCIE_USB3_SEL,
+		       speed == SPEED_2500 ? TAURUS_LANE_CTRL_SGMII_2500 :
+					     TAURUS_LANE_CTRL_SGMII_1G);
+	taurus_glb_rmw(serdes, serdes->ctrl_off + TAURUS_LANE_SGMII_PCS,
+		       serdes->ctrl + TAURUS_LANE_SGMII_PCS,
+		       TAURUS_LANE_PCS_SDS_MODE | TAURUS_LANE_PCS_ABILITY |
 		       TAURUS_LANE_PCS_SPEED |
-		       (speed == SPEED_2500 ? TAURUS_LANE_PCS_2500 : 0),
+		       (speed == SPEED_2500 ? TAURUS_LANE_PCS_SPDUP_INI : 0),
 		       taurus_lane_pcs(0, speed));
 	serdes->speed = speed;
 }
@@ -485,18 +497,17 @@ static int taurus_serdes_power_on(struct phy *phy)
 
 	mutex_lock(&serdes->lock);
 	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
-		       TAURUS_LANE_CTRL_DISABLE | TAURUS_LANE_CTRL_ENABLE,
-		       TAURUS_LANE_CTRL_ENABLE);
+		       TAURUS_LANE_CTRL_SGMII_SEL, TAURUS_LANE_CTRL_SGMII_1G);
 	taurus_glb_rmw(serdes, serdes->power_off, serdes->power,
-		       TAURUS_LANE_POWER_OFF | TAURUS_LANE_POWER_ON,
-		       TAURUS_LANE_POWER_ON);
+		       TAURUS_LANE_POWER_S3_CLR | TAURUS_LANE_POWER_S3_ON,
+		       TAURUS_LANE_POWER_S3_ON);
 	writel(TAURUS_LANE_TX_IDLE, serdes->tx + TAURUS_LANE_TX_CTRL);
-	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_MISC,
-			 serdes->ctrl + TAURUS_LANE_CTRL_MISC,
-			 TAURUS_LANE_CTRL_MISC_INIT);
-	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_CTRL_PCS,
-			 serdes->ctrl + TAURUS_LANE_CTRL_PCS,
-			 TAURUS_LANE_CTRL_PCS_INIT);
+	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_SGMII_MISC,
+			 serdes->ctrl + TAURUS_LANE_SGMII_MISC,
+			 TAURUS_LANE_SGMII_MISC_INIT);
+	taurus_glb_write(serdes, serdes->ctrl_off + TAURUS_LANE_SGMII_PCS,
+			 serdes->ctrl + TAURUS_LANE_SGMII_PCS,
+			 TAURUS_LANE_SGMII_PCS_INIT);
 	serdes->speed = SPEED_UNKNOWN;
 	mutex_unlock(&serdes->lock);
 	return 0;
@@ -512,10 +523,10 @@ static int taurus_serdes_power_off(struct phy *phy)
 
 	mutex_lock(&serdes->lock);
 	taurus_glb_rmw(serdes, serdes->ctrl_off, serdes->ctrl,
-		       TAURUS_LANE_CTRL_ENABLE, 0);
+		       TAURUS_LANE_CTRL_SGMII_SEL, 0);
 	taurus_glb_rmw(serdes, serdes->power_off, serdes->power,
-		       TAURUS_LANE_POWER_ON | TAURUS_LANE_POWER_OFF,
-		       TAURUS_LANE_POWER_OFF);
+		       TAURUS_LANE_POWER_S3_ON | TAURUS_LANE_POWER_S3_ISOLATE,
+		       TAURUS_LANE_POWER_S3_ISOLATE);
 	serdes->speed = SPEED_UNKNOWN;
 	mutex_unlock(&serdes->lock);
 	return 0;
@@ -745,7 +756,7 @@ static ssize_t p6_fpga_mode_store(struct device *dev,
 	serdes->p6_fpga_mode = mode;
 	if (mode == TAURUS_P6_FPGA_CANE)
 		taurus_sds_rmw(serdes->sds + TAURUS_SDS_MISC,
-			       TAURUS_SDS_MISC_FORCE_AN, 0);
+			       TAURUS_SDS_MISC_CFG_FB_ON, 0);
 	taurus_p6_fpga_apply_locked(serdes);
 	mutex_unlock(&serdes->lock);
 	return count;
@@ -764,11 +775,11 @@ static ssize_t p6_status_show(struct device *dev,
 	mutex_lock(&serdes->lock);
 	mode = serdes->p6_fpga_mode;
 	sds_speed = serdes->sds_speed;
-	ctrl = readl(serdes->sds + TAURUS_SDS_CTRL);
-	iface = readl(serdes->sds + TAURUS_SDS_IFACE);
-	lane0 = readl(serdes->sds + TAURUS_SDS_LANE_MODE(0));
+	ctrl = readl(serdes->sds + TAURUS_SDS_RESET);
+	iface = readl(serdes->sds + TAURUS_SDS_MODE);
+	lane0 = readl(serdes->sds + TAURUS_SDS_CH_ABILITY(0));
 	misc = readl(serdes->sds + TAURUS_SDS_MISC);
-	stat34 = readl(serdes->sds + TAURUS_SDS_STAT34);
+	stat34 = readl(serdes->sds + TAURUS_SDS_IF_STATUS);
 	status = readl(serdes->sds + TAURUS_SDS_STATUS);
 	p0_r2 = taurus_sds_read(serdes, TAURUS_SDS_REG_P0_R2);
 	p1_r30 = taurus_sds_read(serdes, TAURUS_SDS_REG_P1_R30);

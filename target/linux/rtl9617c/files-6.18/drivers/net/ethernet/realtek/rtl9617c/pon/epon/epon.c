@@ -168,8 +168,8 @@ int rtl_pon_epon_prepare_locked(struct rtl9617c_pon *pon)
 	rtl_pon_update(pon->epon_control, BIT(18), 0);
 	writel(0x5000, pon->mac + PCS_RX);
 	writel(0x03020000, pon->mac + PCS_TX);
-	writel((0x59 << 16) | 0x48, pon->mac + RTT_RX);
-	writel((0x18 << 16) | 0x16, pon->mac + RTT_TX);
+	writel((0x59 << 16) | 0x48, pon->mac + RTT_10G_RX);
+	writel((0x18 << 16) | 0x16, pon->mac + RTT_10G_TX);
 	rtl_pon_update(pon->mac + RX_LOCALTIME, GENMASK(16, 0), 0x10006);
 	/* Normal MPCP-controlled laser bursts, matching aal_epon_mac_init. */
 	rtl_pon_update(pon->mac + EPON_STATIC, BIT(1), 0);
@@ -279,7 +279,7 @@ ssize_t rtl_pon_epon_state(struct rtl9617c_pon *pon, char *buf)
 		readl(pon->mac + TX_1G), readl(pon->mac + PCS_RX), readl(pon->mac + PCS_TX),
 		readl(pon->mac + EPON_FEC_XG), readl(pon->mac + FEC_1G), readl(pon->mac + RX_DROP),
 		readl(pon->mac + MIB_CTRL), readl(pon->mac + MIB_STATUS),
-		readl(pon->mac + RTT_RX), readl(pon->mac + RTT_TX),
+		readl(pon->mac + RTT_10G_RX), readl(pon->mac + RTT_10G_TX),
 		pon->epon_crypto_llids, pon->epon_crypto_error, pon->epon_rx_resets, pon->epon_link_events,
 		pon->epon_tx_action, pon->epon_tx_error);
 }
@@ -354,10 +354,16 @@ static ssize_t llid_table_store(struct device *dev, struct device_attribute *att
 		return -EINVAL;
 	mutex_lock(&pon->control_lock);
 	mutex_lock(&pon->lock);
-	ret = rtl_pon_mode_is_epon(pon->mode) ?
-		rtl_pon_llid_update(pon, add, index, mac, llid, multicast) : -EOPNOTSUPP;
-	if (!ret)
-		ret = rtl_pon_pdc_refresh(pon);
+	if (!rtl_pon_mode_is_epon(pon->mode)) {
+		ret = -EOPNOTSUPP;
+	} else if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon)) {
+		ret = -EAGAIN;
+	} else {
+		ret = rtl_pon_llid_update(pon, add, index, mac, llid,
+					  multicast);
+		if (!ret)
+			ret = rtl_pon_pdc_refresh(pon);
+	}
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
 	return ret ? ret : count;

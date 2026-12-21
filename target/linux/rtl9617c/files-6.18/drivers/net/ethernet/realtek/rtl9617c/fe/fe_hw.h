@@ -509,12 +509,14 @@ int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
 #define RTL_FE_GLB_DBG_DATA		0x30bc
 #define RTL_FE_L3FE_PE_HDRA_LO		0x1c0U
 #define RTL_FE_L3FE_PE_HDRA_HI		0x1c1U
-#define RTL_L2FE_PP_HDRA_HI		0x11c8
-#define RTL_L2FE_PP_HDRA_LO		0x11cc
-#define RTL_L2FE_PE_HDRA_HI		0x176c
-#define RTL_L2FE_PE_HDRA_LO		0x1770
-#define RTL_L2TM_BM_TX_HDRA_HI		0x2180
-#define RTL_L2TM_BM_TX_HDRA_LO		0x2184
+#define RTL_L2FE_PP_HDRA_LO		0x11c4
+#define RTL_L2FE_PP_HDRA_MID		0x11c8
+#define RTL_L2FE_PP_HDRA_HI		0x11cc
+#define RTL_L2FE_PE_HDRA_LO		0x1768
+#define RTL_L2FE_PE_HDRA_MID		0x176c
+#define RTL_L2FE_PE_HDRA_HI		0x1770
+#define RTL_L2TM_BM_TX_HDRA_LO		0x2180
+#define RTL_L2TM_BM_TX_HDRA_HI		0x2184
 
 /* L3PE dual-header tables (spec phase0-re3-dualhdr-mc-napt6 §1.1/§1.2).
  *

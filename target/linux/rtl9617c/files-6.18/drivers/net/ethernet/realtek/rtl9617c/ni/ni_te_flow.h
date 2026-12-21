@@ -64,16 +64,23 @@ struct dentry;
 #define L3TE_POL_GRP_IDX_BITS		6u
 
 /*
- * section 2.1 POL3 / flow3 profile: 64 slots. Only the profile table differs from
- * POL; aal_l3_te_policer_flow3_cfg_set reuses the same 0x9108 cfg bank
- * constants, so POL3 cfg sharing is still U13 and nothing here drives it.
+ * section 2.1 POL3 / flow3 profile: 64 slots with dedicated 32-slot cfg bank
+ * registers (0x9184 for slots 0..31, 0x9188 for slots 32..63; verified from
+ * ca-ne.ko aal_l3_te_policer_flow3_cfg_set @0x6f7f0: 0x2461 << 2 = 0x9184
+ * and fc_mgr.ko rtk_8277c_l3_flow_policer3_rate_set @0xc8830, divisor=1000).
+ * Bank 0 slots 1..7 are reserved for per-port ingress policing on Ethernet
+ * ports 0..6 (slot 0 stays unlimited sentinel); completely orthogonal to
+ * POL1 (HostPol/flow policers) and POL2 (Hardware Audit/AppLimit).
  */
+#define L3TE_POL_FLOW3_CFG(id)		(0x9184u + (((id) >> 5) * 4u))
 #define L3TE_POL_FLOW3_ACC		0x918cu
 #define L3TE_POL_FLOW3_DATA2		0x9190u
 #define L3TE_POL_FLOW3_DATA1		0x9194u
 #define L3TE_POL_FLOW3_DATA0		0x9198u
 #define L3TE_POL_FLOW3_SLOTS		64u
 #define L3TE_POL_FLOW3_IDX_BITS		6u
+#define RTL_TE_PORT_POL3_SLOTS		7u	/* Ethernet ports 0..6 */
+#define RTL_TE_PORT_POL3_BASE		1u	/* POL3 slots 1..7 */
 
 /*
  * section 2.4 flow cfg: 8 registers of 16 bits, each shared by 32 flows
@@ -86,6 +93,7 @@ struct dentry;
 #define L3TE_POL_BANK_SLOTS		32u
 #define L3TE_POL_CFG_TYPE		GENMASK(2, 0)
 #define L3TE_POL_CFG_TYPE_OFF		0u
+#define L3TE_POL_CFG_TYPE_TRTCM		1u
 #define L3TE_POL_CFG_TYPE_ON		2u
 /* cfg bit4 = rate mode; preserved, measurement semantics still U4 */
 #define L3TE_POL_CFG_RATE_MODE		BIT(4)
@@ -496,6 +504,14 @@ struct rtl_te_audit_group {
 	u32 dl_kbps;
 };
 
+struct rtl_te_port_pol3 {
+	bool active;
+	bool dual_rate;		/* pir_kbps > cir_kbps -> RFC2698 type=1 */
+	u64 cir_kbps;
+	u64 pir_kbps;
+	u32 cbs;
+};
+
 struct rtl_te_flow {
 	struct device *dev;
 	struct regmap *regs;
@@ -538,6 +554,11 @@ struct rtl_te_flow {
 	bool audit_pol1_dummy;
 	struct rtl_te_audit_group audit[RTL_TE_AUDIT_GROUPS];
 	struct delayed_work audit_poll_work;
+	/* L3TE POL3 bank 0 (slots 1..7) per-port ingress policers for Ethernet
+	 * ports 0..6 when FE bypasses L2TE into L3FE. Guarded by ->lock.
+	 */
+	bool pol3_bank0_inited;
+	struct rtl_te_port_pol3 port_pol3[RTL_TE_PORT_POL3_SLOTS];
 };
 
 int rtl_te_flow_init(struct rtl9617c_ni *ni);
@@ -545,6 +566,7 @@ void rtl_te_flow_exit(struct rtl9617c_ni *ni);
 void rtl_te_flow_set_sync(struct rtl_te_flow *te, void (*sync)(void *data),
 			  void *data);
 
+int rtl_te_policer_ensure_ready(struct rtl_te_flow *te);
 int rtl_te_policer_alloc(struct rtl_te_flow *te, u64 cir_bps, u64 pir_bps,
 			 u32 cbs_bytes, u32 pbs_bytes, u8 *slot);
 int rtl_te_policer_update(struct rtl_te_flow *te, u8 slot, u64 cir_bps,
@@ -669,5 +691,15 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 int rtl_te_audit_clear_rates(struct rtl_te_flow *te);
 int rtl_te_audit_mib_sample(struct rtl_te_flow *te);
 int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp);
+
+/* L3TE POL3 per-port ingress policing for Ethernet ports 0..6 (slots 1..7). */
+int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
+			 bool enable, u64 cir_kbps, u64 pir_kbps,
+			 u32 burst_bytes);
+int rtl_te_port_pol3_slot(struct rtl_te_flow *te, unsigned int port_id,
+			  u8 *slot);
+int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
+			  u32 *type, u64 *cir_kbps, u64 *pir_kbps,
+			  u32 *cbs, u32 *pbs, u8 *slot);
 
 #endif /* RTL9617C_NI_TE_FLOW_H */

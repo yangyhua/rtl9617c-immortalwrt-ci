@@ -105,7 +105,7 @@ static void taurus_uart_stop_tx(struct uart_port *port)
 						   uart);
 
 	temp = readl(port->membase + TAURUS_UINT_EN);
-	writel(temp & ~TAURUS_CFG_TX_EN, port->membase + TAURUS_UINT_EN);
+	writel(temp & ~TAURUS_INT_TX_EMPTY, port->membase + TAURUS_UINT_EN);
 
 	if (cp->en_gpio) {
 		taurus_uart_wait_tx_empty(port);
@@ -151,7 +151,7 @@ static void taurus_uart_start_tx(struct uart_port *port)
 	unsigned long temp;
 
 	temp = readl(port->membase + TAURUS_UINT_EN);
-	writel(temp | TAURUS_CFG_TX_EN, port->membase + TAURUS_UINT_EN);
+	writel(temp | TAURUS_INT_TX_EMPTY, port->membase + TAURUS_UINT_EN);
 
 	if (readl(port->membase + TAURUS_UINFO) & TAURUS_INFO_TX_EMPTY)
 		taurus_uart_transmit_buffer(port);
@@ -162,7 +162,7 @@ static void taurus_uart_stop_rx(struct uart_port *port)
 	unsigned long temp;
 
 	temp = readl(port->membase + TAURUS_UINT_EN);
-	writel(temp & ~TAURUS_CFG_RX_EN, port->membase + TAURUS_UINT_EN);
+	writel(temp & ~TAURUS_INT_RX_NON_EMPTY, port->membase + TAURUS_UINT_EN);
 }
 
 static void taurus_uart_enable_ms(struct uart_port *port)
@@ -208,7 +208,7 @@ static int taurus_uart_startup(struct uart_port *port)
 	temp |= (TAURUS_CFG_UART_EN | TAURUS_CFG_TX_EN | TAURUS_CFG_RX_EN | 0x3);
 	writel(temp, port->membase + TAURUS_UCFG);
 	temp = readl(port->membase + TAURUS_UINT_EN);
-	writel(temp | TAURUS_CFG_TX_EN | TAURUS_CFG_RX_EN,
+	writel(temp | TAURUS_INT_TX_EMPTY | TAURUS_INT_RX_NON_EMPTY,
 	       port->membase + TAURUS_UINT_EN);
 
 	uart_port_unlock_irqrestore(port, flags);

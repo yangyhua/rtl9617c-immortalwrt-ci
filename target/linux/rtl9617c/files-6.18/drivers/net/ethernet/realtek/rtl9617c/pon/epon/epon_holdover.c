@@ -90,7 +90,8 @@ int rtl_pon_epon_holdover_set(struct rtl9617c_pon *pon, const u8 *data, size_t c
 		ret = -EOPNOTSUPP;
 	else if (channel >= pon->llid_count)
 		ret = -EINVAL;
-	else if (!pon->mpcp_enabled || !(pon->registered & BIT(channel)))
+	else if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon) ||
+		 !pon->mpcp_enabled || !(pon->registered & BIT(channel)))
 		ret = -EAGAIN;
 	else if (get_unaligned_be64(data + 1) != pon->epon_llid_epoch[channel])
 		ret = -ESTALE;

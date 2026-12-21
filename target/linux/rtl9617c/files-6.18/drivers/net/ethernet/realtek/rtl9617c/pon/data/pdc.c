@@ -140,7 +140,9 @@ int __rtl_pon_pdc_configure(struct rtl9617c_pon *pon)
 
 	lockdep_assert_held(&pon->control_lock);
 	lockdep_assert_held(&pon->lock);
-	if (!pon->mac_prepared) {
+	if (!pon->mac_prepared || !rtl_pon_pdc_ready(pon) ||
+	    (rtl_pon_mode_is_epon(pon->mode) &&
+	     !rtl_pon_epon_mac_ready(pon))) {
 		ret = -EAGAIN;
 		goto unlock;
 	}

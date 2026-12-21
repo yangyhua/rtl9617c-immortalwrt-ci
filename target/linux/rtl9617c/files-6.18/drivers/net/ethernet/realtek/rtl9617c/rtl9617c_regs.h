@@ -288,6 +288,11 @@
 #define RTL_TE_GLB_POLICER_EN		BIT(0)
 #define RTL_TE_GLB_SHAPER_EN		BIT(1)
 #define RTL_TE_GLB_TAILDROP_EN		BIT(2)
+#define RTL_L3TE_POL_PORT_CTRL0(p)	(0x90cc + 4 * (p))
+#define RTL_L3TE_POL_PORT_ACCESS	0x90ec
+#define RTL_L3TE_POL_PORT_DATA2		0x90f0
+#define RTL_L3TE_POL_PORT_DATA1		0x90f4
+#define RTL_L3TE_POL_PORT_DATA0		0x90f8
 #define RTL_L3TE_SHP_IPG_CFG		0x9300
 #define RTL_L3TE_SHP_PORT_IPG_SEL	0x9304
 #define RTL_L3TE_SHP_PORT_ACCESS	0x9310
@@ -470,8 +475,8 @@
 #define RTL_L3FE_GLB_CPU_REMAP_DPID1	0x315c
 #define RTL_FE_CAM_CMD			0x3200
 #define RTL_FE_CAM_DATA			0x3214
-#define RTL_FE_CAM_DATA_AUX		0x3218
-#define RTL_FE_CAM_AUX_L4_CSUM		BIT(16)
+#define RTL_FE_PP_SPCL_PKT_DET_CFG	0x3218
+#define RTL_FE_PP_SPCL_L4_CSUM_CHK_EN	BIT(16)
 #define RTL_FE_PP_PARSING_ERR_FWD_0	0x3240
 #define RTL_FE_PP_ERR_FWD_PKT_L3_LEN	GENMASK(15, 14)
 #define RTL_FE_PP_PARSING_ERR_FWD_1	0x3244
@@ -481,15 +486,15 @@
 #define RTL_FE_PP_ERR_ACT_FORWARD	2U
 #define RTL_FE_TPID0			0x3278
 #define RTL_FE_TPID1			0x327c
-#define RTL_FE_TPID2			0x3280
+#define RTL_FE_PP_TPID_CTRL		0x3280
 #define RTL_FE_CLASSIFIER_CMD		0x33b0
 #define RTL_FE_CLASSIFIER_DATA		0x33cc
 #define RTL_FE_LPB_CFG			0x3400
 #define RTL_FE_LPB_PROFILE		0x3404
 #define RTL_FE_LPB_TABLE(n, side)	(0x3414 + (n) * 12 + (side) * 4)
-#define RTL_FE_PPP_PROTOCOL0		0x3500
+#define RTL_FE_PE_PPPOE_CFG		0x3500
 #define RTL_FE_PPP_PROTOCOL1		0x3504
-#define RTL_FE_PPP_CONFIG		0x3508
+#define RTL_FE_PE_MIB_CFG		0x3508
 #define RTL_FE_CONTROL			0x351c
 #define RTL_FE_MTU(n)			(0x3520 + ((n) / 2) * 4)
 #define RTL_FE_RX_COUNTER_CMD		0x35a4
@@ -511,13 +516,13 @@
 #define RTL_FE_DEFAULT_SLOT_CFG		0x3854
 #define RTL_FE_DEFAULT_BASE_HIGH	0x3858
 #define RTL_FE_DEFAULT_BASE_LOW		0x385c
-#define RTL_FE_PARSER_CFG		0x3860
+#define RTL_FE_HS_DEFAULT_ACTION_0	0x3860
 #define RTL_FE_HASH_CFG			0x38a0
 #define RTL_FE_CACHE_DATA		0x38ac
 #define RTL_FE_CACHE_CMD		0x38b0
 #define RTL_FE_KEY_MASK_0		0x38b8
 #define RTL_FE_KEY_MASK_1		0x38bc
-#define RTL_FE_HASH_ENABLE		0x38c4
+#define RTL_FE_HS_CACHE_MISC		0x38c4
 #define RTL_FE_SWO_CLEAR		0x38d8
 #define RTL_FE_SWO_DATA			0x38dc
 #define RTL_FE_SWO_CMD			0x38e0
@@ -553,7 +558,7 @@ static inline void rtl_ne_write(struct regmap *regs, unsigned int reg, u32 val)
 static inline void rtl_ne_rmw(struct regmap *regs, unsigned int reg, u32 clear,
 			      u32 set)
 {
-	rtl_ne_write(regs, reg, (rtl_ne_read(regs, reg) & ~clear) | set);
+	regmap_update_bits(regs, reg, clear | set, set);
 }
 
 static inline int rtl_ne_indirect(struct regmap *regs, unsigned int reg, u32 cmd,

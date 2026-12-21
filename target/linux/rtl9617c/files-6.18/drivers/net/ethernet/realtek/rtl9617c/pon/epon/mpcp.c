@@ -375,7 +375,8 @@ int rtl_pon_mpcp_configure_locked(struct rtl9617c_pon *pon)
 		ret = -EOPNOTSUPP;
 		goto unlock;
 	}
-	if (!pon->mac_prepared || !is_valid_ether_addr(pon->onu_mac)) {
+	if (!pon->mac_prepared || !rtl_pon_epon_mac_ready(pon) ||
+	    !is_valid_ether_addr(pon->onu_mac)) {
 		ret = -EAGAIN;
 		goto unlock;
 	}
@@ -412,7 +413,7 @@ int rtl_pon_mpcp_configure_locked(struct rtl9617c_pon *pon)
 		GENMASK(18, 16) | BIT(31));
 	/* 0x2050 is MPCP_DIS_PEND_TIME_THRED. It is separate from the MPCP/GATE
 	 * timeout and the timestamp-drift auto-deregistration selected above. */
-	rtl_pon_update(pon->mac + REGISTER_TIMEOUT, GENMASK(19, 0) | BIT(31),
+	rtl_pon_update(pon->mac + MPCP_DIS_PEND_TIME_THRED, GENMASK(19, 0) | BIT(31),
 		       0xffff | BIT(31));
 	rtl_pon_update(pon->mac + LASER_TIME, GENMASK(7, 0) | GENMASK(23, 16), 32 | (32 << 16));
 	writel(0, pon->mac + OFFLINE);

@@ -11,5 +11,10 @@ struct taurus_soc_data {
 
 int taurus_soc_data_get(struct taurus_soc_data *data);
 unsigned int taurus_soc_refclk_khz(void);
+#ifdef CONFIG_SOC_REALTEK_TAURUS
+void taurus_soc_syscon_init(void);
+#else
+static inline void taurus_soc_syscon_init(void) {}
+#endif
 
 #endif

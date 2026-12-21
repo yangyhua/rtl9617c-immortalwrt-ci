@@ -8,7 +8,6 @@
 #include "fe/fe.h"
 
 #define NI_OAM_PORT			12
-#define NI_OAM_MAP_DEST			12
 #define NI_OAM_ES_SPEED_10G		6
 
 static DEFINE_MUTEX(rtl_ni_tx_hook_lock);
@@ -149,9 +148,8 @@ u32 rtl9617c_ni_pon_gate(struct device *dev, u32 enabled)
 
 	spin_lock_irqsave(&ni->tx_lock, flags);
 	saved = rtl_ni_read(ni, RTL_QM_ES_CTRL1);
-	rtl_ni_write(ni, RTL_QM_ES_CTRL1,
-		     (saved & ~RTL_QM_ES_CTRL1_PUC_EN) |
-		     FIELD_PREP(RTL_QM_ES_CTRL1_PUC_EN, enabled));
+	rtl_ni_rmw(ni, RTL_QM_ES_CTRL1, RTL_QM_ES_CTRL1_PUC_EN,
+		   FIELD_PREP(RTL_QM_ES_CTRL1_PUC_EN, enabled));
 	rtl_ni_read(ni, RTL_QM_ES_CTRL1);
 	spin_unlock_irqrestore(&ni->tx_lock, flags);
 	return FIELD_GET(RTL_QM_ES_CTRL1_PUC_EN, saved);
@@ -180,26 +178,8 @@ EXPORT_SYMBOL_GPL(rtl9617c_ni_report_state);
 
 int rtl9617c_ni_oam_configure(struct device *dev)
 {
-	static const unsigned int index[] = {
-		15,
-		15 | RTL_L2FE_ARB_PDPID_MAP_MY_MAC,
-		15 | RTL_L2FE_ARB_PDPID_MAP_POL,
-		15 | RTL_L2FE_ARB_PDPID_MAP_POL | RTL_L2FE_ARB_PDPID_MAP_MY_MAC,
-	};
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
-	unsigned int i;
-	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(index); i++) {
-		rtl_ni_write(ni, RTL_L2FE_ARB_PDPID_MAP_TBL_DATA,
-			     FIELD_PREP(RTL_L2FE_ARB_PDPID_MAP_PDPID,
-					NI_OAM_MAP_DEST));
-		ret = rtl_ne_table_write(ni->regs,
-					 RTL_L2FE_ARB_PDPID_MAP_TBL_ACCESS,
-					 index[i]);
-		if (ret)
-			return ret;
-	}
 	rtl_ni_write(ni, RTL_L2TM_ES_SCH_CFG0(NI_OAM_PORT),
 		     FIELD_PREP(RTL_L2TM_ES_SCH_VOQ_EN, 0xff) |
 		     FIELD_PREP(RTL_L2TM_ES_SCH_SPEED, NI_OAM_ES_SPEED_10G));
@@ -214,13 +194,19 @@ int rtl9617c_ni_mib_read(struct device *dev, unsigned int port,
 	struct rtl9617c_ni *ni = rtl_ni_from_dev(dev);
 	int ret;
 
-	if (port >= RTL_NI_GE_PORTS)
+	if (port >= RTL_NI_PORTS || !READ_ONCE(ni->ports[port]))
 		return -EINVAL;
 
 	mutex_lock(&ni->mib_lock);
-	ret = rtl_ni_mib_update(ni, port);
-	if (!ret)
-		memcpy(counters, ni->mib[port], sizeof(ni->mib[port]));
+	if (port == RTL_NI_PORT_P6) {
+		ret = rtl_ni_mib_p6_pm(ni, counters);
+	} else if (rtl_ni_is_ge(port)) {
+		ret = rtl_ni_mib_update(ni, port);
+		if (!ret)
+			memcpy(counters, ni->mib[port], sizeof(ni->mib[port]));
+	} else {
+		ret = -EINVAL;
+	}
 	mutex_unlock(&ni->mib_lock);
 	return ret;
 }
@@ -262,6 +248,13 @@ int rtl9617c_ni_ets_to_weights(const struct tc_ets_qopt_offload *qopt,
 	return rtl_ni_qos_ets_to_weights(qopt, weights);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_ets_to_weights);
+
+int rtl9617c_ni_pon_setup_tc(struct device *dev, enum tc_setup_type type,
+			     void *data)
+{
+	return rtl_ni_qos_setup_pon_tc(rtl_ni_from_dev(dev), type, data);
+}
+EXPORT_SYMBOL_GPL(rtl9617c_ni_pon_setup_tc);
 
 int rtl9617c_ni_fe_setup_tc(struct device *dev, struct net_device *netdev,
 			    enum tc_setup_type type, void *data)

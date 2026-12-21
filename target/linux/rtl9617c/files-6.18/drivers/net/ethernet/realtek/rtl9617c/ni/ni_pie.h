@@ -2,6 +2,8 @@
 #ifndef RTL9617C_NI_PIE_H
 #define RTL9617C_NI_PIE_H
 
+#include <linux/bitfield.h>
+
 struct rtl_te_flow;
 struct dentry;
 
@@ -13,9 +15,14 @@ struct dentry;
 #define L3FE_HS_AQM_SET_EN		BIT(0)
 #define L3FE_HS_AQM_SET_MIB_MODE	BIT(1)
 #define L3FE_HS_AQM_SET_ACT_WRED	BIT(2)	/* 0=PIE, 1=CoS-remark/WRED */
-#define L3FE_HS_AQM_MID			0x3aa8U
-#define L3FE_HS_AQM_BIG			0x3aacU
-#define L3FE_HS_AQM_INTER		0x3ab0U
+#define L3FE_HS_AQM_INTER		0x3aa8U
+#define L3FE_HS_AQM_MID			0x3aacU
+#define L3FE_HS_AQM_BIG			0x3ab0U
+#define L3FE_HS_AQM_THR_ON		GENMASK(12, 0)
+#define L3FE_HS_AQM_THR_OFF		GENMASK(25, 13)
+#define L3FE_HS_AQM_THR_SIZE		GENMASK(29, 26)
+#define L3FE_HS_AQM_MID_DEFAULT		FIELD_PREP(L3FE_HS_AQM_THR_ON, 512U)
+#define L3FE_HS_AQM_BIG_DEFAULT		FIELD_PREP(L3FE_HS_AQM_THR_ON, 4096U)
 #define L3FE_HS_AQM_INTER_DEFAULT	0x5000a2d0U
 
 /* L3TE Hardware PIE AQM Engine (NE+0x9800..0x9c5c) */

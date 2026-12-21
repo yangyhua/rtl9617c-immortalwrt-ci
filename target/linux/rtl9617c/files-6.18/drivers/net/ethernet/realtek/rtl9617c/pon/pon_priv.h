@@ -182,6 +182,7 @@ void rtl_pon_mib_get_stats64(struct rtl9617c_pon *pon, struct net_device *dev,
 #define RTL_XGTC_4008	0x4008
 #define RTL_XGTC_400C	0x400c
 #define RTL_XGTC_402C	0x402c
+#define RTL_XGTC_4110	0x4110
 #define RTL_XGTC_4118	0x4118
 #define RTL_XGTC_411C	0x411c
 #define RTL_XGTC_4124	0x4124

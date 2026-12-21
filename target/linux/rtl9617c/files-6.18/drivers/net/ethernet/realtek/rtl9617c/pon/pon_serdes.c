@@ -231,6 +231,10 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	rtl_pon_ctrl_update(pon, BIT(8) | BIT(9), 0);
 	msleep(100);
 	pon->mode = mode;
+	pon->puc_agr_en = false;
+	pon->puc_agr_kbps = 0;
+	pon->tbf_handle = 0;
+	pon->tbf_ifindex = 0;
 	rtl_pon_update(pon->optical_control, BIT(30), pon->los_invert << 30);
 	rtl_pon_ctrl_update(pon, BIT(0), epon ? BIT(0) : 0);
 	if (epon)
@@ -329,7 +333,6 @@ ssize_t rtl_pon_serdes_registers(struct rtl9617c_pon *pon, char *buf)
 	}
 	return length;
 }
-
 
 static ssize_t serdes_show(struct device *dev, struct device_attribute *attr, char *buf)
 {

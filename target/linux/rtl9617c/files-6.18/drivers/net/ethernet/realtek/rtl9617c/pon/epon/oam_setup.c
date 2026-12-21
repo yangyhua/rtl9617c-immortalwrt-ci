@@ -41,6 +41,11 @@ static struct net_device *rtl_oam_allocate(struct rtl9617c_pon *pon, unsigned in
 				    RTL9617C_NI_TX_OFFLOAD_FEATURES;
 		dev->wanted_features |= RTL9617C_NI_TX_OFFLOAD_FEATURES;
 		dev->features |= NETIF_F_RXCSUM | offload;
+		if (!index) {
+			dev->hw_features |= NETIF_F_HW_TC;
+			dev->wanted_features |= NETIF_F_HW_TC;
+			dev->features |= NETIF_F_HW_TC;
+		}
 		dev->vlan_features =
 			(dev->vlan_features & ~RTL9617C_NI_TX_OFFLOAD_FEATURES) |
 			offload;

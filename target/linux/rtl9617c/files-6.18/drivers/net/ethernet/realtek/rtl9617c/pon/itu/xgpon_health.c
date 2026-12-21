@@ -8,7 +8,6 @@
 #include "pon/pon_priv.h"
 #include "pon/itu/xgpon_hw.h"
 
-
 /* Original one-second O1/O23/O5 checks; a reset reason is retained for diagnosis. */
 static unsigned int rtl_xgpon_health_check(struct rtl9617c_pon *pon, u32 state)
 {
@@ -73,7 +72,7 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 {
 	struct rtl9617c_pon *pon = container_of(to_delayed_work(work), struct rtl9617c_pon, xgpon_health_work);
 	const struct rtl_dq_io io = {pon, rtl_xgpon_read, rtl_xgpon_write, rtl_xgpon_indirect};
-	u32 state, ready, reason = 0;
+	u32 state, reason = 0;
 	int ret;
 
 	mutex_lock(&pon->control_lock);
@@ -118,6 +117,7 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 	}
 	if (pon->xgpon_rogue_pending) {
 		pon->xgpon_rogue_pending = false;
+		pon->xgpon_watchdog_busy = 0;
 		rtl_pon_dying_gasp_stop(pon);
 		netif_carrier_off(pon->omci_device);
 		msleep(1);
@@ -132,8 +132,10 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 		rtl_pon_update(pon->mac + RTL_XGTC_4D00, BIT(0), 0);
 		rtl_pon_itu_carrier(pon);
 	}
-	if (pon->xgpon_recover)
+	if (pon->xgpon_recover) {
+		pon->xgpon_watchdog_busy = 0;
 		goto reschedule;
+	}
 	state = readl(pon->mac + RTL_XGTC_4D30) & 7;
 	if (pon->xgpon_restore_pending) {
 		if (state < 3) {
@@ -155,17 +157,19 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 			for (unsigned int i = 0; i < 8; i++)
 				writel(pon->xgpon_puc_saved.valid[i], pon->mac + VALID_VOQ0 - i * 4);
 			pon->xgpon_restore_pending = false;
+			pon->xgpon_watchdog_busy = 0;
 			rtl_pon_itu_carrier(pon);
 		}
 	}
 	if (pon->xgpon_watchdog_armed) {
-		for (unsigned int i = 0; i < 20; i++) {
-			ready = readl(pon->mac + RTL_XGTC_4AFC);
-			if (!(ready & BIT(31)))
-				break;
+		if (readl(pon->mac + RTL_XGTC_4AFC) & BIT(31)) {
+			if (pon->xgpon_watchdog_busy < 3)
+				pon->xgpon_watchdog_busy++;
+			if (pon->xgpon_watchdog_busy >= 3)
+				reason = 5;
+		} else {
+			pon->xgpon_watchdog_busy = 0;
 		}
-		if (ready & BIT(31))
-			reason = 5;
 	}
 	if (!reason && time_after_eq(jiffies, pon->xgpon_health_at)) {
 		pon->xgpon_health_at = jiffies + HZ;

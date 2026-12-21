@@ -40,6 +40,8 @@
 #define RTL8221B_VND1_SERDES_CTRL	0x75f3
 #define RTL8221B_SERDES_CTRL_OPTION	BIT(0)
 
+#define RTL822X_VND2_C22_REG(reg)	(0xa400 + 2 * (reg))
+
 #define RTL8221B_VND2_PHY_STATE		0xa420
 #define RTL8221B_PHY_STATE_MASK		GENMASK(1, 0)
 #define RTL8221B_PHY_STATE_READY	3
@@ -69,20 +71,11 @@
 					 BIT(TRIGGER_NETDEV_RX) | \
 					 BIT(TRIGGER_NETDEV_TX))
 
-enum rtl8221b_led_mode {
-	RTL8221B_LED_MODE_DEFAULT = 0,
-	RTL8221B_LED_MODE_HW_CTRL,
-	RTL8221B_LED_MODE_BRIGHTNESS,
-};
-
 struct rtl8221b_hisgmii_priv {
 	bool patch;
 	bool serdes_option;
 	u32 serdes_option_mode;
 	struct rtl822x_led led;
-	enum rtl8221b_led_mode led_mode[RTL8221B_LED_COUNT];
-	unsigned long led_rules[RTL8221B_LED_COUNT];
-	enum led_brightness led_brightness[RTL8221B_LED_COUNT];
 };
 
 static u32 rtl8221b_hisgmii_phy_id(struct phy_device *phydev)
@@ -104,16 +97,46 @@ int rtl8221b_hisgmii_match_phy_device(struct phy_device *phydev,
 int rtl8221b_hisgmii_probe(struct phy_device *phydev)
 {
 	struct device_node *np = phydev->mdio.dev.of_node;
+	struct device_node *leds, *led;
 	struct rtl8221b_hisgmii_priv *priv;
+	int ret;
 
 	priv = devm_kzalloc(&phydev->mdio.dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+
 	phydev->priv = priv;
 
 	priv->patch = of_property_read_bool(np, "realtek,vendor-patch");
 	priv->serdes_option = !of_property_read_u32(np, "realtek,serdes-option-mode",
 						    &priv->serdes_option_mode);
+
+	leds = of_get_child_by_name(np, "leds");
+	if (leds) {
+		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
+					 RTL8221B_VND2_LCR6,
+					 RTL8221B_LCR6_ACT_ALL);
+		if (ret < 0) {
+			of_node_put(leds);
+			return ret;
+		}
+		for_each_available_child_of_node(leds, led) {
+			u32 index;
+
+			if (of_property_read_u32(led, "reg", &index) ||
+			    index >= RTL8221B_LED_COUNT)
+				continue;
+			ret = rtl822x_led_hw_control_set(phydev, &priv->led,
+							 index,
+							 RTL8221B_LED_DEFAULT_RULES);
+			if (ret < 0) {
+				of_node_put(led);
+				of_node_put(leds);
+				return ret;
+			}
+		}
+		of_node_put(leds);
+	}
 
 	return 0;
 }
@@ -267,63 +290,20 @@ static int rtl8221b_hisgmii_enable(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	ret = phy_write(phydev, MII_BMCR, BMCR_RESET);
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2,
+			    RTL822X_VND2_C22_REG(MII_BMCR), BMCR_RESET);
 	if (ret < 0)
 		return ret;
-	ret = phy_read_poll_timeout(phydev, MII_BMCR, val, !(val & BMCR_RESET),
-				    20000, 10000000, true);
+	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND2,
+					RTL822X_VND2_C22_REG(MII_BMCR), val,
+					!(val & BMCR_RESET), 20000, 600000,
+					true);
 	if (ret < 0)
 		phydev_warn(phydev, "reset timeout: %d\n", ret);
 
-	return phy_set_bits(phydev, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
-}
-
-static int rtl8221b_hisgmii_led_apply_state(struct phy_device *phydev, u8 index)
-{
-	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
-
-	if (index >= RTL8221B_LED_COUNT)
-		return -EINVAL;
-
-	switch (priv->led_mode[index]) {
-	case RTL8221B_LED_MODE_HW_CTRL:
-		return rtl822x_led_hw_control_set(phydev, &priv->led, index,
-						  priv->led_rules[index]);
-	case RTL8221B_LED_MODE_BRIGHTNESS:
-		return rtl822x_led_brightness_set(phydev, &priv->led, index,
-						  priv->led_brightness[index]);
-	case RTL8221B_LED_MODE_DEFAULT:
-	default:
-		return rtl822x_led_hw_control_set(phydev, &priv->led, index,
-						  RTL8221B_LED_DEFAULT_RULES);
-	}
-}
-
-static int rtl8221b_hisgmii_led_init(struct phy_device *phydev)
-{
-	struct phy_led *phyled;
-	int ret;
-
-	if (list_empty(&phydev->leds))
-		return 0;
-
-	/*
-	 * Clear only the per-LED activity enables. The blink frequency, duty
-	 * and LPI fields in the same register must keep their reset values:
-	 * zeroing them makes the lamp look dark when linked and dim on traffic.
-	 */
-	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_LCR6,
-				 RTL8221B_LCR6_ACT_ALL);
-	if (ret < 0)
-		return ret;
-
-	list_for_each_entry(phyled, &phydev->leds, list) {
-		ret = rtl8221b_hisgmii_led_apply_state(phydev, phyled->index);
-		if (ret < 0)
-			return ret;
-	}
-
-	return 0;
+	return phy_set_bits_mmd(phydev, MDIO_MMD_VEND2,
+				RTL822X_VND2_C22_REG(MII_BMCR),
+				BMCR_ANENABLE | BMCR_ANRESTART);
 }
 
 int rtl8221b_hisgmii_config_init(struct phy_device *phydev)
@@ -331,6 +311,11 @@ int rtl8221b_hisgmii_config_init(struct phy_device *phydev)
 	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
 	u32 rev = rtl8221b_hisgmii_phy_id(phydev) & RTL8221B_REV_MASK;
 	int ret;
+
+	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
+				 MDIO_CTRL1_LPOWER);
+	if (ret < 0)
+		return ret;
 
 	ret = rtl8221b_hisgmii_wait_ready(phydev);
 	if (ret < 0)
@@ -408,10 +393,6 @@ int rtl8221b_hisgmii_config_init(struct phy_device *phydev)
 	if (ret < 0)
 		phydev_warn(phydev, "HiSGMII enable failed: %d\n", ret);
 
-	ret = rtl8221b_hisgmii_led_init(phydev);
-	if (ret < 0)
-		return ret;
-
 	__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces);
 	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
 	return 0;
@@ -458,45 +439,25 @@ int rtl8221b_hisgmii_read_status(struct phy_device *phydev)
 }
 
 int rtl8221b_led_brightness_set(struct phy_device *phydev, u8 index,
-					enum led_brightness value)
+				enum led_brightness value)
 {
 	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
-
-	if (index >= RTL8221B_LED_COUNT)
-		return -EINVAL;
-
-	priv->led_mode[index] = RTL8221B_LED_MODE_BRIGHTNESS;
-	priv->led_brightness[index] = value;
 
 	return rtl822x_led_brightness_set(phydev, &priv->led, index, value);
 }
 
 int rtl8221b_led_hw_control_set(struct phy_device *phydev, u8 index,
-					unsigned long rules)
+				unsigned long rules)
 {
 	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
-
-	if (index >= RTL8221B_LED_COUNT)
-		return -EINVAL;
-
-	priv->led_mode[index] = RTL8221B_LED_MODE_HW_CTRL;
-	priv->led_rules[index] = rules;
 
 	return rtl822x_led_hw_control_set(phydev, &priv->led, index, rules);
 }
 
 int rtl8221b_led_polarity_set(struct phy_device *phydev, int index,
-				      unsigned long modes)
+			      unsigned long modes)
 {
 	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
-	int ret;
 
-	if (index < 0 || index >= RTL8221B_LED_COUNT)
-		return -EINVAL;
-
-	ret = rtl822x_led_polarity_set(phydev, &priv->led, index, modes);
-	if (ret < 0)
-		return ret;
-
-	return rtl8221b_hisgmii_led_apply_state(phydev, index);
+	return rtl822x_led_polarity_set(phydev, &priv->led, index, modes);
 }

@@ -20,58 +20,51 @@ struct taurus_reset_data {
 	spinlock_t lock;
 	struct regmap *glb;
 	u32 reg_off;
+	bool active_low;
 	void __iomem *iobase;
 	struct reset_controller_dev rcdev;
 };
 
-static int taurus_reset_assert(struct reset_controller_dev *rcdev,
-			       unsigned long id)
+static int taurus_reset_update(struct reset_controller_dev *rcdev,
+			       unsigned long id, bool assert)
 {
 	struct taurus_reset_data *data = container_of(rcdev,
 						       struct taurus_reset_data,
 						       rcdev);
 	int bank = id / TAURUS_RESET_BANK_SZ;
 	int offset = id % TAURUS_RESET_BANK_SZ;
+	bool set = assert ^ data->active_low;
 	unsigned long flags;
 	u32 reg;
 	void __iomem *addr;
 
 	if (data->glb)
 		return regmap_update_bits(data->glb, data->reg_off + bank * 4,
-					  BIT(offset), BIT(offset));
+					  BIT(offset), set ? BIT(offset) : 0);
 
 	addr = data->iobase + TAURUS_RESET_REG_OFF + bank * 4;
 	spin_lock_irqsave(&data->lock, flags);
 	reg = readl(addr);
-	writel(reg | BIT(offset), addr);
+	if (set)
+		reg |= BIT(offset);
+	else
+		reg &= ~BIT(offset);
+	writel(reg, addr);
 	spin_unlock_irqrestore(&data->lock, flags);
 
 	return 0;
 }
 
+static int taurus_reset_assert(struct reset_controller_dev *rcdev,
+			       unsigned long id)
+{
+	return taurus_reset_update(rcdev, id, true);
+}
+
 static int taurus_reset_deassert(struct reset_controller_dev *rcdev,
 				 unsigned long id)
 {
-	struct taurus_reset_data *data = container_of(rcdev,
-						       struct taurus_reset_data,
-						       rcdev);
-	int bank = id / TAURUS_RESET_BANK_SZ;
-	int offset = id % TAURUS_RESET_BANK_SZ;
-	unsigned long flags;
-	u32 reg;
-	void __iomem *addr;
-
-	if (data->glb)
-		return regmap_update_bits(data->glb, data->reg_off + bank * 4,
-					  BIT(offset), 0);
-
-	addr = data->iobase + TAURUS_RESET_REG_OFF + bank * 4;
-	spin_lock_irqsave(&data->lock, flags);
-	reg = readl(addr);
-	writel(reg & ~BIT(offset), addr);
-	spin_unlock_irqrestore(&data->lock, flags);
-
-	return 0;
+	return taurus_reset_update(rcdev, id, false);
 }
 
 static int taurus_reset_status(struct reset_controller_dev *rcdev,
@@ -89,11 +82,11 @@ static int taurus_reset_status(struct reset_controller_dev *rcdev,
 
 		if (ret)
 			return ret;
-		return !!(reg & BIT(offset));
+		return !!(reg & BIT(offset)) ^ data->active_low;
 	}
 
 	reg = readl(data->iobase + TAURUS_RESET_REG_OFF + bank * 4);
-	return !!(reg & BIT(offset));
+	return !!(reg & BIT(offset)) ^ data->active_low;
 }
 
 static const struct reset_control_ops taurus_reset_ops = {
@@ -135,6 +128,8 @@ static int taurus_reset_probe(struct platform_device *pdev)
 			return PTR_ERR(data->iobase);
 	}
 
+	data->active_low = of_property_read_bool(pdev->dev.of_node,
+						 "realtek,active-low");
 	spin_lock_init(&data->lock);
 
 	data->rcdev.owner = THIS_MODULE;

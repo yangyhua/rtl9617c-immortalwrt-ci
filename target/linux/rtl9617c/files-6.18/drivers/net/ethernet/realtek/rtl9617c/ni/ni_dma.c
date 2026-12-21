@@ -33,12 +33,12 @@
 #define DMA_LSO_PARA_WORD0		0x048
 #define DMA_LSO_PARA_WORD1		0x04c
 #define DMA_LSO_DEBUG0			0x050
-#define DMA_LSO_DEBUG0_FSM_MASK		GENMASK(7, 4)
+#define DMA_LSO_DEBUG0_FSM_MASK		GENMASK(6, 4)
 #define DMA_LSO_DEBUG0_FSM_STUCK	5U
 #define DMA_LSO_DEBUG1			0x054
 #define DMA_LSO_DEBUG2			0x058
-#define DMA_GLB_ACE_MIRROR		0x0c8
-#define DMA_GLB_ACE_MIRROR_INIT		2U
+#define DMA_GLB_CCI_MAP			0x0c8
+#define DMA_GLB_CCI_MAP_INIT		2U
 #define DMA_VP_COUNT			12U
 #define DMA_VP(n)			(0x100 + (n) * 0xa0)
 #define DMA_VP_ENABLE			0x00
@@ -57,7 +57,7 @@
 #define DMA_VP_MISC_IRQ_TX		BIT(0)
 #define DMA_VP_HEADER_A			0x78
 #define DMA_VP_HEADER_A_LDPID		GENMASK(8, 3)
-#define DMA_VP_HEADER_A_INIT		BIT(9)
+#define DMA_VP_HEADER_A_FEBYPASS	BIT(9)
 #define DMA_SS_CTRL			0x900
 #define DMA_SS_CTRL_EN			BIT(31)
 #define DMA_AXI_CONFIG			0xd80
@@ -65,7 +65,7 @@
 #define DMA_AXI_CONFIG_INIT		0x7aff
 #define DMA_AFT_CTRL			0xf00
 #define DMA_AFT_CTRL_RESET		BIT(31)
-#define DMA_AFT_CTRL_LIMIT_MASK		GENMASK(15, 4)
+#define DMA_AFT_CTRL_LIMIT_MASK		GENMASK(17, 4)
 #define DMA_AFT_CTRL_LIMIT		64
 #define DMA_AFT_CTRL_INIT		(FIELD_PREP(DMA_AFT_CTRL_LIMIT_MASK, \
 						    DMA_AFT_CTRL_LIMIT) | \
@@ -1039,7 +1039,7 @@ static int rtl_ni_dma_ring_start(struct rtl_ni_dma *dma,
 	if (ret)
 		return ret;
 	writel(FIELD_PREP(DMA_VP_HEADER_A_LDPID, RTL_NI_CPU_PORT) |
-	       DMA_VP_HEADER_A_INIT, vp + DMA_VP_HEADER_A);
+	       DMA_VP_HEADER_A_FEBYPASS, vp + DMA_VP_HEADER_A);
 	writel(DMA_VP_ENABLE_ALL, vp + DMA_VP_ENABLE);
 	return 0;
 }
@@ -1070,9 +1070,9 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN1);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN2);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN3);
-	val = readl(base + DMA_GLB_ACE_MIRROR);
-	writel((val & ~0xffU) | DMA_GLB_ACE_MIRROR_INIT,
-	       base + DMA_GLB_ACE_MIRROR);
+	val = readl(base + DMA_GLB_CCI_MAP);
+	writel((val & ~0xffU) | DMA_GLB_CCI_MAP_INIT,
+	       base + DMA_GLB_CCI_MAP);
 	val = readl(base + DMA_AXI_CONFIG);
 	writel((val & ~DMA_AXI_CONFIG_MASK) | DMA_AXI_CONFIG_INIT,
 	       base + DMA_AXI_CONFIG);

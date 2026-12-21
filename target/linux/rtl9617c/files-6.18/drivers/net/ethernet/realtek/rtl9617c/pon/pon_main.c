@@ -304,9 +304,14 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 	pon->dev = dev;
 	for (unsigned int i = 0; i < ARRAY_SIZE(pon->uni_ports); i++)
 		pon->uni_ports[i] = ARRAY_SIZE(pon->uni_ports) - 1 - i;
-	if (device_property_count_u8(dev, "realtek,uni-ports") == ARRAY_SIZE(pon->uni_ports))
-		device_property_read_u8_array(dev, "realtek,uni-ports", pon->uni_ports,
+	if (device_property_count_u8(dev, "realtek,uni-ports") ==
+	    ARRAY_SIZE(pon->uni_ports)) {
+		ret = device_property_read_u8_array(dev, "realtek,uni-ports",
+					      pon->uni_ports,
 					      ARRAY_SIZE(pon->uni_ports));
+		if (ret)
+			return dev_err_probe(dev, ret, "realtek,uni-ports\n");
+	}
 	pon->tx_disable = devm_gpiod_get(dev, "tx-disable", GPIOD_OUT_HIGH);
 	if (IS_ERR(pon->tx_disable))
 		return dev_err_probe(dev, PTR_ERR(pon->tx_disable), "PON TX-disable GPIO\n");

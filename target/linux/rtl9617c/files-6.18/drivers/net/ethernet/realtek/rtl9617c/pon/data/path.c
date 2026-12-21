@@ -61,11 +61,16 @@ void rtl_pon_itu_carrier(struct rtl9617c_pon *pon)
 int rtl_pon_itu_paths_invalidate(struct rtl9617c_pon *pon, enum rtl_pon_mode mode)
 {
 	static const struct rtl_itu_paths empty;
+	struct rtl_itu_path_state *old;
 	struct net_device *dev = rcu_access_pointer(pon->data_devices[0]);
 	int ret = 0;
 
 	lockdep_assert_held(&pon->lock);
-	pon->itu_paths_ready = false;
+	old = rcu_replace_pointer(pon->itu_paths, NULL,
+				  lockdep_is_held(&pon->lock));
+	if (old)
+		kvfree_rcu(old, rcu);
+	WRITE_ONCE(pon->itu_paths_ready, false);
 	pon->itu_path_epoch++;
 	if (dev) {
 		netif_carrier_off(dev);
@@ -294,7 +299,8 @@ ssize_t rtl_pon_itu_paths_write(struct rtl9617c_pon *pon, const char *buf, size_
 	    !memcmp(&old->paths, &state->paths, rtl_itu_paths_bytes(&state->paths)))
 		goto unlock;
 	dev = rcu_access_pointer(pon->data_devices[0]);
-	netif_tx_disable(dev);
+	if (dev)
+		netif_tx_disable(dev);
 	rtl_pon_itu_paths_invalidate(pon, pon->mode);
 	ret = pon->itu_paths_error;
 	if (ret) goto wake;
@@ -306,12 +312,13 @@ ssize_t rtl_pon_itu_paths_write(struct rtl9617c_pon *pon, const char *buf, size_
 	old = rcu_replace_pointer(pon->itu_paths, state, lockdep_is_held(&pon->lock));
 	if (old) kvfree_rcu(old, rcu);
 	state = NULL;
-	pon->itu_paths_ready = entries != 0;
+	WRITE_ONCE(pon->itu_paths_ready, entries != 0);
 	rtl_pon_itu_carrier(pon);
 wake:
 	pon_event(pon, PON_EV_ITU_PATHS, (u32)ret, entries, (u32)session);
 	pon->itu_paths_error = ret;
-	if (netif_running(dev)) netif_tx_wake_all_queues(dev);
+	if (dev && netif_running(dev))
+		netif_tx_wake_all_queues(dev);
 unlock:
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
@@ -379,14 +386,12 @@ ssize_t rtl_pon_itu_paths_state(struct rtl9617c_pon *pon, char *buf)
 	return length;
 }
 
-
 static ssize_t itu_paths_write(struct file *file, struct kobject *kobj,
 	const struct bin_attribute *attr, char *buf, loff_t offset, size_t count)
 {
 	return rtl_pon_itu_paths_upload(dev_get_drvdata(kobj_to_dev(kobj)), buf, offset, count);
 }
 BIN_ATTR(itu_paths, 0200, NULL, itu_paths_write, 0);
-
 
 static ssize_t data_path_show(struct device *dev, struct device_attribute *attr, char *buf)
 {

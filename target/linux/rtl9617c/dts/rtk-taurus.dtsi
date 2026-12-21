@@ -174,7 +174,7 @@
 
 		soc_id: soc {
 			compatible = "realtek,taurus-soc", "syscon";
-			reg = <0 0xf4320000 0 0x1000>;
+			reg = <0 0xf4320000 0 0x3cc>;
 		};
 
 		soc_clks: clock-controller@f4320000 {
@@ -358,6 +358,7 @@
 		pon_rst: reset-controller@f4320094 {
 			compatible = "realtek,taurus-reset";
 			reg = <0x0 0xf4320094 0x0 0x4>;
+			realtek,active-low;
 			#reset-cells = <1>;
 		};
 

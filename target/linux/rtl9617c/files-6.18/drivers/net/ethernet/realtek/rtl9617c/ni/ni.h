@@ -307,7 +307,6 @@ struct rtl_ni_qm {
 	void __iomem *axi;
 	void *dq;
 	dma_addr_t dq_dma;
-	void *lan_dq;
 	dma_addr_t lan_dq_dma;
 	size_t lan_dq_size;
 	unsigned int lan_dq_bufs;

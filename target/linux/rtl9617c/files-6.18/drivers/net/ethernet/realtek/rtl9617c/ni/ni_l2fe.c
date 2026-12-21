@@ -55,11 +55,11 @@ MODULE_PARM_DESC(l2fe_bridge,
 
 /* L2FE PP ILPB indirect table (word1 bits [14:3] hold default_vid) */
 #define L2FE_ILPB_ACC			0x11e4U
-#define L2FE_ILPB_DATA0			0x11e8U
-#define L2FE_ILPB_DATA1			0x11ecU
+#define L2FE_ILPB_DATA4			0x11e8U
+#define L2FE_ILPB_DATA3			0x11ecU
 #define L2FE_ILPB_DATA2			0x11f0U
-#define L2FE_ILPB_DATA3			0x11f4U
-#define L2FE_ILPB_DATA4			0x11f8U
+#define L2FE_ILPB_DATA1			0x11f4U
+#define L2FE_ILPB_DATA0			0x11f8U
 #define L2FE_ILPB_DFT_VID_MASK		GENMASK(14, 3)
 
 /* L2FE VE global check & VLAN indirect tables */
@@ -356,7 +356,7 @@ static int l2fe_ilpb_read_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 					  u16 *vid)
 {
 	int ret;
-	u32 w1;
+	u32 d3;
 
 	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
 	if (ret)
@@ -367,15 +367,15 @@ static int l2fe_ilpb_read_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 	if (ret)
 		return ret;
 
-	w1 = rtl_ni_read(ni, L2FE_ILPB_DATA1);
-	*vid = FIELD_GET(L2FE_ILPB_DFT_VID_MASK, w1);
+	d3 = rtl_ni_read(ni, L2FE_ILPB_DATA3);
+	*vid = FIELD_GET(L2FE_ILPB_DFT_VID_MASK, d3);
 	return 0;
 }
 
 static int l2fe_ilpb_write_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 					   u16 vid)
 {
-	u32 w0, w1, w2, w3, w4;
+	u32 d4, d3, d2, d1, d0;
 	int ret;
 
 	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
@@ -387,20 +387,20 @@ static int l2fe_ilpb_write_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 	if (ret)
 		return ret;
 
-	w0 = rtl_ni_read(ni, L2FE_ILPB_DATA0);
-	w1 = rtl_ni_read(ni, L2FE_ILPB_DATA1);
-	w2 = rtl_ni_read(ni, L2FE_ILPB_DATA2);
-	w3 = rtl_ni_read(ni, L2FE_ILPB_DATA3);
-	w4 = rtl_ni_read(ni, L2FE_ILPB_DATA4);
+	d4 = rtl_ni_read(ni, L2FE_ILPB_DATA4);
+	d3 = rtl_ni_read(ni, L2FE_ILPB_DATA3);
+	d2 = rtl_ni_read(ni, L2FE_ILPB_DATA2);
+	d1 = rtl_ni_read(ni, L2FE_ILPB_DATA1);
+	d0 = rtl_ni_read(ni, L2FE_ILPB_DATA0);
 
-	w1 = (w1 & ~L2FE_ILPB_DFT_VID_MASK) |
+	d3 = (d3 & ~L2FE_ILPB_DFT_VID_MASK) |
 	     FIELD_PREP(L2FE_ILPB_DFT_VID_MASK, vid & 0xfffU);
 
-	rtl_ni_write(ni, L2FE_ILPB_DATA0, w0);
-	rtl_ni_write(ni, L2FE_ILPB_DATA1, w1);
-	rtl_ni_write(ni, L2FE_ILPB_DATA2, w2);
-	rtl_ni_write(ni, L2FE_ILPB_DATA3, w3);
-	rtl_ni_write(ni, L2FE_ILPB_DATA4, w4);
+	rtl_ni_write(ni, L2FE_ILPB_DATA4, d4);
+	rtl_ni_write(ni, L2FE_ILPB_DATA3, d3);
+	rtl_ni_write(ni, L2FE_ILPB_DATA2, d2);
+	rtl_ni_write(ni, L2FE_ILPB_DATA1, d1);
+	rtl_ni_write(ni, L2FE_ILPB_DATA0, d0);
 	rtl_ni_write(ni, L2FE_ILPB_ACC,
 		     ldpid | L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY);
 	return l2fe_wait_busy(ni, L2FE_ILPB_ACC);
@@ -1593,20 +1593,14 @@ static int __init rtl_ni_l2fe_late_init(void)
 		struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(dev);
 
 		if (port && port->ni) {
-			dev->hw_features |= NETIF_F_HW_TC |
-					    NETIF_F_HW_VLAN_CTAG_FILTER;
-			dev->features |= NETIF_F_HW_TC |
-					 NETIF_F_HW_VLAN_CTAG_FILTER;
-			if (!ni)
-				ni = port->ni;
+			ni = port->ni;
+			break;
 		}
 	}
 	rtnl_unlock();
 
-	if (ni) {
-		rtl_ni_fc_ext_init(ni);
+	if (ni)
 		rtl_ni_l2fe_register_ni(ni);
-	}
 
 	return 0;
 }

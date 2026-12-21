@@ -38,6 +38,7 @@
 
 		lan_deepq: lan-deepq@c000000 {
 			reg = <0 0x0c000000 0 0x01500000>;
+			no-map;
 		};
 		tz-smc@eeff000 {
 			reg = <0 0x0eeff000 0 0x1000>;

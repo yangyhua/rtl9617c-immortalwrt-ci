@@ -128,8 +128,8 @@ static int pie_hw_reset(struct rtl_te_flow *te)
 	pie_write(te, L3TE_PIE_TIMER_INTERVAL, 150U);
 
 	/* Hash AQM classifier defaults (Small/Mid/Big thresholds) */
-	pie_write(te, L3FE_HS_AQM_MID, 65536U);
-	pie_write(te, L3FE_HS_AQM_BIG, 524288U);
+	pie_write(te, L3FE_HS_AQM_MID, L3FE_HS_AQM_MID_DEFAULT);
+	pie_write(te, L3FE_HS_AQM_BIG, L3FE_HS_AQM_BIG_DEFAULT);
 	pie_write(te, L3FE_HS_AQM_INTER, L3FE_HS_AQM_INTER_DEFAULT);
 	spin_unlock_irqrestore(&te->lock, flags);
 
@@ -208,7 +208,7 @@ static int pie_show(struct seq_file *s, void *unused)
 	spin_unlock_irqrestore(&te->lock, flags);
 
 	seq_printf(s,
-		   "mode=%s cm_selection=%u wred_en=%u ecn=%u aqm_set=0x%08x aqm_mid=%u aqm_big=%u aqm_inter=0x%08x\n",
+		   "mode=%s cm_selection=%u wred_en=%u ecn=%u aqm_set=0x%08x aqm_mid=0x%08x aqm_big=0x%08x aqm_inter=0x%08x\n",
 		   (snap->glb & L3TE_GLB_CTRL_CM_SEL_PIE) ? "pie" : "wred",
 		   !!(snap->glb & L3TE_GLB_CTRL_CM_SEL_PIE),
 		   !!(snap->glb & L3TE_GLB_CTRL_WRED_EN),

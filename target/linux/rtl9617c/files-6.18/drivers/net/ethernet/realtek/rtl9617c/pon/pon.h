@@ -74,7 +74,6 @@ struct rtl_itu_path_state {
 struct sock;
 struct platform_device;
 
-
 enum rtl_gpon_drain_phase {
 	RTL_GPON_DRAIN_IDLE, RTL_GPON_DRAIN_INVALIDATE, RTL_GPON_DRAIN_PORT, RTL_GPON_DRAIN_ALLOC,
 	RTL_GPON_DRAIN_PROBE, RTL_GPON_DRAIN_PROBE_WAIT, RTL_GPON_DRAIN_QUEUE,
@@ -85,7 +84,9 @@ enum rtl_gpon_drain_phase {
 
 struct rtl_gpon_drain {
 	enum rtl_gpon_drain_phase phase;
-	unsigned int port, queue, probe;
+	unsigned int port, queue;
+	u8 probe_mask;
+	u8 flush_retries;
 	u32 config, drop, gtc, valid[8], pvt[5], limit;
 	u32 bytes[8], packets[8], alloc_word;
 	u16 alloc_id;
@@ -125,11 +126,13 @@ struct rtl9617c_pon {
 	struct delayed_work epon_holdover_work;
 	struct delayed_work gpon_recovery_work;
 	bool gpon_recover;
+	u8 gpon_recovery_retries;
 	struct rtl_gpon_drain gpon_drain;
 	struct delayed_work xgpon_recovery_work;
 	struct delayed_work xgpon_health_work;
 	bool xgpon_recover, xgpon_auto_recover;
 	bool xgpon_watchdog_armed, xgpon_restore_pending;
+	u8 xgpon_watchdog_busy;
 	bool xgpon_rogue_pending;
 	u32 xgpon_rogue_last_ms, xgpon_rogue_count[2];
 	unsigned long xgpon_health_at, xgpon_restore_at;
@@ -181,6 +184,7 @@ struct rtl9617c_pon {
 	struct u64_stats_sync mib_syncp;
 	struct rtnl_link_stats64 mib_stats;
 	struct rtnl_link_stats64 mib_base;
+	struct rtnl_link_stats64 mib_raw_base;
 	u64 mib_gen;
 	enum rtl_pon_mode mib_mode;
 	bool mib_valid;
@@ -201,6 +205,8 @@ struct rtl9617c_pon {
 	int puc_error;
 	bool puc_agr_en;
 	u32 puc_agr_kbps;
+	u32 tbf_handle;
+	int tbf_ifindex;
 	struct rtl9617c_ni_endpoint oam_endpoint;
 	struct sock *oam_netlink;
 	struct net_device __rcu *oam_devices[32];
@@ -269,7 +275,6 @@ static inline int rtl_pon_mode_is_epon(enum rtl_pon_mode mode)
 	return mode <= RTL_PON_EPON_BI10G;
 }
 
-
 void rtl_pon_update(void __iomem *reg, u32 mask, u32 value);
 int rtl_pon_serdes_restart_locked(struct rtl9617c_pon *pon);
 int rtl_pon_serdes_configure(struct rtl9617c_pon *pon, enum rtl_pon_mode mode);
@@ -306,6 +311,9 @@ void rtl_pon_itu_carrier(struct rtl9617c_pon *pon);
 int rtl_pon_itu_paths_invalidate(struct rtl9617c_pon *pon, enum rtl_pon_mode mode);
 void rtl_pon_itu_paths_remove(struct rtl9617c_pon *pon);
 netdev_tx_t rtl_pon_itu_data_transmit(struct rtl9617c_pon *pon, struct sk_buff *skb, struct net_device *dev);
+bool rtl_pon_itu_evto_unsupported(struct rtl9617c_pon *pon,
+				  struct net_device *dev,
+				  struct sk_buff *skb);
 void rtl_pon_itu_data_receive(struct rtl9617c_pon *pon, struct napi_struct *napi,
 	struct sk_buff *skb, unsigned int source);
 int rtl_pon_gpon_activation_locked(struct rtl9617c_pon *pon, bool enable);

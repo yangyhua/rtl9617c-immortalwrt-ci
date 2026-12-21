@@ -34,39 +34,40 @@ static netdev_tx_t rtl_data_transmit(struct sk_buff *skb, struct net_device *dev
 {
 	struct rtl_oam_port *port = netdev_priv(dev);
 	struct rtl9617c_pon *pon = port->pon;
-	unsigned int queues = READ_ONCE(pon->llid_count) > RTL_EPON_QUEUE_SPLIT_LLIDS ?
-			      RTL_EPON_QUEUES_HIGH_LLID : RTL_EPON_QUEUES_LOW_LLID;
-	unsigned int queue = rtl_epon_tx_queue(skb, queues);
+	unsigned int queues, queue, data_ldpid;
+	u8 prefix[RTL_OAM_PREFIX_BYTES];
+	struct rtl9617c_ni_frame frame = {
+		.header_high = RTL_NI_HEADER_HIGH_OAM,
+	};
+
+	if (!rtl_pon_mode_is_epon(READ_ONCE(pon->mode)))
+		return rtl_pon_itu_data_transmit(pon, skb, dev);
+
+	queues = READ_ONCE(pon->llid_count) > RTL_EPON_QUEUE_SPLIT_LLIDS ?
+		 RTL_EPON_QUEUES_HIGH_LLID : RTL_EPON_QUEUES_LOW_LLID;
+	queue = rtl_epon_tx_queue(skb, queues);
 	/* rtl9617c_ni_fe_add_port() registers this netdev as
 	 * (source 7, destination 32 + llid, id llid), so a frame for it must
 	 * carry ldpid = 32 + llid; putting the bare LLID there leaves the
 	 * fabric with no destination rule and the frame never reaches the
 	 * PON. The OAM control netdev instead uses LDPID 15. */
-	unsigned int data_ldpid = (RTL_NI_HDR_DATA_LDPID_BASE + port->llid) &
-				  RTL_NI_HDR_LDPID_MASK;
+	data_ldpid = (RTL_NI_HDR_DATA_LDPID_BASE + port->llid) &
+		     RTL_NI_HDR_LDPID_MASK;
 	/* Data frames reuse the OAM control container because the PUC only
 	 * strips the internal Ethernet header on that path; a bare Ethernet
 	 * frame leaves the NI without a container. */
-	u8 prefix[RTL_OAM_PREFIX_BYTES];
-	struct rtl9617c_ni_frame frame = {
-		.header_high = RTL_NI_HEADER_HIGH_OAM,
-		.header_low = rtl9617c_ni_header_low(data_ldpid, queue),
-	};
-
+	frame.header_low = rtl9617c_ni_header_low(data_ldpid, queue);
 	rtl_oam_prefix(prefix, port->llid);
 	frame.prefix = prefix;
 	frame.prefix_length = RTL_OAM_PREFIX_BYTES;
 	frame.oam = true;
 
-	if (!rtl_pon_mode_is_epon(READ_ONCE(pon->mode)))
-		return rtl_pon_itu_data_transmit(pon, skb, dev);
 	if (!netif_carrier_ok(dev) || skb->len < ETH_HLEN ||
 	    skb->len > RTL_EPON_MAX_FRAME_BYTES) {
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	pon_event(pon, PON_EV_OAM_TX, port->llid, skb->len, queue);
 	return rtl9617c_ni_transmit(pon->ni_dev, dev, skb, &frame);
 }
 
@@ -93,34 +94,44 @@ static int rtl_data_setup_tc(struct net_device *dev, enum tc_setup_type type, vo
 
 	if (type == TC_SETUP_QDISC_TBF) {
 		struct tc_tbf_qopt_offload *tbf = data;
+		struct rtl9617c_pon *pon = port->pon;
 		u64 kbps;
 		int ret = 0;
 
 		if (!tbf || tbf->parent != TC_H_ROOT || port->llid >= 32)
 			return -EOPNOTSUPP;
-		mutex_lock(&port->pon->lock);
+		mutex_lock(&pon->lock);
 		switch (tbf->command) {
 		case TC_TBF_REPLACE:
+			if (pon->tbf_handle &&
+			    pon->tbf_ifindex != dev->ifindex) {
+				ret = -EBUSY;
+				break;
+			}
 			kbps = max_t(u64,
 				     div_u64(tbf->replace_params.rate.rate_bytes_ps * 8ULL,
 					     1000ULL),
 				     1ULL);
-			ret = rtl_puc_aggregate_shaper_set(port->pon, true, kbps,
+			ret = rtl_puc_aggregate_shaper_set(pon, true, kbps,
 							   tbf->replace_params.max_size);
-			if (!ret)
-				port->tbf_handle = tbf->handle;
+			if (!ret) {
+				pon->tbf_handle = tbf->handle;
+				pon->tbf_ifindex = dev->ifindex;
+			}
 			break;
 		case TC_TBF_DESTROY:
-			if (port->tbf_handle != tbf->handle)
+			if (tbf->handle != pon->tbf_handle ||
+			    pon->tbf_ifindex != dev->ifindex)
 				break;
-			port->tbf_handle = 0;
-			ret = rtl_puc_aggregate_shaper_set(port->pon, false, 0, 0);
+			pon->tbf_handle = 0;
+			pon->tbf_ifindex = 0;
+			ret = rtl_puc_aggregate_shaper_set(pon, false, 0, 0);
 			break;
 		default:
 			ret = -EOPNOTSUPP;
 			break;
 		}
-		mutex_unlock(&port->pon->lock);
+		mutex_unlock(&pon->lock);
 		return ret;
 	}
 
@@ -136,11 +147,19 @@ static int rtl_data_setup_tc(struct net_device *dev, enum tc_setup_type type, vo
 		if (!ets || port->llid >= 32)
 			return -EOPNOTSUPP;
 		mutex_lock(&port->pon->lock);
+		if (!rtl_pon_mode_is_epon(READ_ONCE(port->pon->mode)) ||
+		    !rtl_pon_puc_ready(port->pon) ||
+		    rtl_pon_rd(port->pon, VOQ_MODE) != 0) {
+			mutex_unlock(&port->pon->lock);
+			return -EOPNOTSUPP;
+		}
 		switch (ets->command) {
 		case TC_ETS_REPLACE:
 			if (ets->parent != TC_H_ROOT &&
-			    (!port->tbf_handle ||
-			     ets->parent != TC_H_MAKE(port->tbf_handle, 1))) {
+			    (!port->pon->tbf_handle ||
+			     port->pon->tbf_ifindex != dev->ifindex ||
+			     ets->parent !=
+			     TC_H_MAKE(port->pon->tbf_handle, 1))) {
 				ret = -EOPNOTSUPP;
 				break;
 			}
@@ -193,6 +212,12 @@ static int rtl_data_setup_tc(struct net_device *dev, enum tc_setup_type type, vo
 		return ret;
 	}
 
+	if (type == TC_SETUP_BLOCK || type == TC_SETUP_CLSFLOWER) {
+		if (port->llid)
+			return -EOPNOTSUPP;
+		return rtl9617c_ni_pon_setup_tc(port->pon->ni_dev, type, data);
+	}
+
 	return rtl9617c_ni_fe_setup_tc(port->pon->ni_dev, dev, type, data);
 }
 
@@ -218,6 +243,10 @@ static netdev_features_t rtl_data_features_check(struct sk_buff *skb,
 	if (skb_is_gso(skb) &&
 	    (skb->encapsulation || skb->len > rtl9617c_ni_tx_gso_max()))
 		features &= ~NETIF_F_GSO_MASK;
+	if ((features & (NETIF_F_GSO_MASK | NETIF_F_CSUM_MASK)) &&
+	    (skb_is_gso(skb) || skb->ip_summed == CHECKSUM_PARTIAL) &&
+	    rtl_pon_itu_evto_unsupported(port->pon, dev, skb))
+		features &= ~(NETIF_F_GSO_MASK | NETIF_F_CSUM_MASK);
 	return features;
 }
 
@@ -244,7 +273,6 @@ const struct net_device_ops rtl_data_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_get_stats64 = rtl_data_get_stats64,
 };
-
 
 void rtl_pon_data_address(struct rtl9617c_pon *pon)
 {

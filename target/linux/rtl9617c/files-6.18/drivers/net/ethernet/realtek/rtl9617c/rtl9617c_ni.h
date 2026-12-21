@@ -84,6 +84,8 @@ struct tc_ets_qopt_offload;
 
 int rtl9617c_ni_ets_to_weights(const struct tc_ets_qopt_offload *qopt,
 			       u8 weights[8]);
+int rtl9617c_ni_pon_setup_tc(struct device *dev, enum tc_setup_type type,
+			     void *data);
 int rtl9617c_ni_fe_setup_tc(struct device *dev, struct net_device *netdev,
 			    enum tc_setup_type type, void *data);
 int rtl9617c_ni_fe_attach(struct device *dev);

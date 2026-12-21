@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/types.h>
+#include <net/net_namespace.h>
 
 struct rtl_fe;
 
@@ -113,18 +114,22 @@ struct rtl_fe_mcast_fib_cfg {
 	u8 keep_o_lspid;
 };
 
-/* One multicast group keyed by (bridge ifindex, MAC, VID), maintained from
- * switchdev PORT_MDB / HOST_MDB notifications and programmed into MCE + ARB
- * MC FIB when mcast_hw=1.
- */
+struct rtl_fe_mcast_member {
+	struct list_head list;
+	int ifindex;
+	u8 source;
+	bool is_hw;
+};
+
 struct rtl_fe_mcast_group {
 	struct list_head list;
+	possible_net_t net;
 	int br_ifindex;
 	u8 addr[ETH_ALEN];
 	u16 vid;
 	u16 mcgid;
 	bool host_member;
-	u16 non_hw_users;
+	struct list_head members;
 	u8 ports[RTL_FE_MCAST_MASK_BYTES];
 };
 
@@ -156,11 +161,11 @@ void rtl_fe_mcast_fib_unpack(const u32 words[RTL_FE_MCAST_FIB_WORDS],
 			     struct rtl_fe_mcast_fib_cfg *cfg);
 bool rtl_fe_mcast_is_data_mac(const u8 *mac);
 bool rtl_fe_mcast_hw_enabled(void);
-bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, int br_ifindex,
-			    const u8 *addr, u16 vid,
+bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const struct net *net,
+			    int br_ifindex, const u8 *addr, u16 vid,
 			    u16 *hw_index, u8 *port_count);
-bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, int br_ifindex,
-			       const u8 *addr, u16 vid,
+bool rtl_fe_mcast_lookup_ports(struct rtl_fe *fe, const struct net *net,
+			       int br_ifindex, const u8 *addr, u16 vid,
 			       u8 ports[RTL_FE_MCAST_MASK_BYTES],
 			       bool *blocked);
 int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
@@ -168,6 +173,7 @@ int rtl_fe_mcast_program_ports(struct rtl_fe *fe, u16 mcgid,
 			       u16 *hw_index);
 void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr);
 void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev);
+void rtl_fe_mcast_port_unlink(struct rtl_fe *fe, struct net_device *dev);
 void rtl_fe_mcast_debugfs_init(struct rtl_fe *fe);
 
 #endif /* RTL9617C_FE_MCAST_H */

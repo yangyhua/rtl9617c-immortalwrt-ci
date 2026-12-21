@@ -342,9 +342,10 @@ static unsigned int rtl_fe_bridge_capture(void *priv, struct sk_buff *skb,
 					  const struct nf_hook_state *state)
 {
 	struct rtl9617c_bridge_frame frame = { }, *saved;
+	struct rtl9617c_bridge_frame unwrapped = { };
 	const struct rtl9617c_bridge_frame *wire;
 	struct rtl_fe_bridge *bridge = priv;
-	struct net_device *brdev;
+	struct net_device *brdev, *lower;
 	u16 protocol;
 
 	if (!rtl_fe_is_enabled(bridge->fe) || !rtl_fe_has_bindings(bridge->fe) ||
@@ -365,7 +366,11 @@ static unsigned int rtl_fe_bridge_capture(void *priv, struct sk_buff *skb,
 	}
 
 	wire = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
-	if (!wire || wire->epoch != (u32)atomic_read(&bridge->epoch))
+	if (!wire || wire->epoch != (u32)atomic_read(&bridge->epoch) ||
+	    wire->port)
+		return NF_ACCEPT;
+	lower = rtl_fe_bridge_lower(state->in, &unwrapped, skb->priority);
+	if (!lower || lower->ifindex != wire->ingress)
 		return NF_ACCEPT;
 	frame.ingress = wire->ingress;
 	frame.epoch = wire->epoch;
@@ -484,13 +489,19 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 	};
 	struct rtl_fe *fe = bridge->fe;
 	struct rtl_fe_flow *flow;
+	struct rtl9617c_bridge_frame unwrapped = { };
+	struct net_device *in_dev, *lower;
 	bool mcast = is_multicast_ether_addr(in->destination);
 	u16 mcast_hw_index = RTL_FE_MCAST_NONE;
 	u8 mcast_ports = 0;
 	unsigned int i;
 	int ret;
 
-	if (in->epoch != (u32)atomic_read(&bridge->epoch) ||
+	if (in->epoch != (u32)atomic_read(&bridge->epoch))
+		return -ENOENT;
+	in_dev = __dev_get_by_index(packet->net, packet->ingress);
+	lower = in_dev ? rtl_fe_bridge_lower(in_dev, &unwrapped, 0) : NULL;
+	if (!lower || lower->ifindex != in->ingress ||
 	    !rtl_fe_bridge_ports(packet->net, packet->bridge, packet->ingress,
 				 out->port, in->source, in->destination,
 				 packet->vid, mcast))
@@ -511,9 +522,9 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 
 		if (rtl_fe_bridge_host_joined(brdev, in->destination))
 			return -EOPNOTSUPP;
-		if (!rtl_fe_mcast_lookup_hw(fe, packet->bridge, in->destination,
-					    packet->vid, &mcast_hw_index,
-					    &mcast_ports))
+		if (!rtl_fe_mcast_lookup_hw(fe, packet->net, packet->bridge,
+					    in->destination, packet->vid,
+					    &mcast_hw_index, &mcast_ports))
 			return -ENOENT;
 		if (fe->itu_netdev && data.output->netdev == fe->itu_netdev)
 			return -EOPNOTSUPP;
@@ -639,7 +650,8 @@ static bool rtl_fe_bridge_snap_valid(struct rtl_fe *fe,
 				 snap->source, snap->destination,
 				 snap->vid, snap->mcast) ||
 	    (snap->mcast && (rtl_fe_bridge_host_joined(brdev, snap->destination) ||
-			     !rtl_fe_mcast_lookup_hw(fe, snap->bridge_index,
+			     !rtl_fe_mcast_lookup_hw(fe, snap->net,
+						     snap->bridge_index,
 						     snap->destination, snap->vid,
 						     &cur_hw,
 						     &mcast_ports) ||
@@ -888,9 +900,15 @@ static int rtl_fe_bridge_netdev_event(struct notifier_block *nb,
 		rtl_fe_bridge_hook_dev(bridge, dev, false);
 		rtl_fe_bridge_queue_flush(bridge, dev, NULL, 0);
 		break;
+	case NETDEV_CHANGEUPPER: {
+		struct netdev_notifier_changeupper_info *cu = ptr;
+
+		if (!cu->linking && netif_is_bridge_master(cu->upper_dev))
+			rtl_fe_mcast_port_unlink(bridge->fe, dev);
+		fallthrough;
+	}
 	case NETDEV_DOWN:
 	case NETDEV_CHANGE:
-	case NETDEV_CHANGEUPPER:
 	case NETDEV_PRECHANGEUPPER:
 	case NETDEV_CHANGEINFODATA:
 	case NETDEV_CHANGEADDR:

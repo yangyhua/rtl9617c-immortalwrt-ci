@@ -26,6 +26,40 @@ static bool rtl_pon_itu_service_entry(struct net_device *dev, const struct rtl_e
 	return true;
 }
 
+bool rtl_pon_itu_evto_unsupported(struct rtl9617c_pon *pon,
+				  struct net_device *dev,
+				  struct sk_buff *skb)
+{
+	struct rtl_itu_path_state *state;
+	struct rtl_evto_packet input, output;
+	unsigned int wire_tags, i;
+	int wire_len;
+	bool unsupported = false;
+
+	rcu_read_lock();
+	state = rcu_dereference(pon->itu_paths);
+	if (!state || !READ_ONCE(pon->itu_paths_ready) ||
+	    rtl_evto_skb_read(&state->paths, skb, &input, &wire_tags))
+		goto unlock;
+	input.service_entry = rtl_pon_itu_service_entry(dev, &input);
+	if (!rtl_itu_path_transmit_vlan(&state->paths, &input, &output))
+		goto unlock;
+	if (output.count > 2)
+		unsupported = true;
+	for (i = 0; i < output.count && !unsupported; i++)
+		if (output.tag[i].tpid != 0x8100 &&
+		    output.tag[i].tpid != 0x88a8 &&
+		    output.tag[i].tpid != 0x9100)
+			unsupported = true;
+	wire_len = (int)skb->len +
+		   ((int)output.count - (int)wire_tags) * VLAN_HLEN;
+	if (skb_is_gso(skb) && wire_len > (int)rtl9617c_ni_tx_gso_max())
+		unsupported = true;
+unlock:
+	rcu_read_unlock();
+	return unsupported;
+}
+
 netdev_tx_t rtl_pon_itu_data_transmit(struct rtl9617c_pon *pon, struct sk_buff *skb, struct net_device *dev)
 {
 	struct rtl_itu_path_state *state;
@@ -86,8 +120,10 @@ void rtl_pon_itu_data_receive(struct rtl9617c_pon *pon, struct napi_struct *napi
 	unsigned int index = source >> 8, wire_tags;
 	struct rtl_evto_packet input, output;
 
-	if ((source & 255) != 7 || !state || !READ_ONCE(pon->itu_paths_ready) ||
-	    !netif_running(dev) || !netif_carrier_ok(dev) || skb->len < ETH_HLEN) goto drop;
+	if (!dev || (source & 255) != 7 || !state ||
+	    !READ_ONCE(pon->itu_paths_ready) || !netif_running(dev) ||
+	    !netif_carrier_ok(dev) || skb->len < ETH_HLEN)
+		goto drop;
 	if (rtl_evto_skb_read(&state->paths, skb, &input, &wire_tags)) goto drop;
 	input.service_entry = 1;
 	path = rtl_itu_path_receive_vlan(&state->paths, index, &input, &output);

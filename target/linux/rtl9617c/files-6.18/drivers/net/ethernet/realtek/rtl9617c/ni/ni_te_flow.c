@@ -27,6 +27,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/math64.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -344,6 +345,20 @@ static int te_policer_ready(struct rtl_te_flow *te)
 
 	te->policer_ready = true;
 	return 0;
+}
+
+int rtl_te_policer_ensure_ready(struct rtl_te_flow *te)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!te || !te->regs)
+		return -EINVAL;
+
+	spin_lock_irqsave(&te->lock, flags);
+	ret = te_policer_ready(te);
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
 }
 
 static int te_flow_alloc_locked(struct rtl_te_flow *te, u64 cir_bps,
@@ -1901,6 +1916,225 @@ int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 		te->audit[grp].dl_bytes = 0;
 		te->audit[grp].ul_drop_pkts = 0;
 		te->audit[grp].dl_drop_pkts = 0;
+	}
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
+}
+
+/* ---------------------------------------------------------------------- */
+/* L3TE POL3 per-port ingress policing (Ethernet ports 0..6 -> slots 1..7) */
+/* ---------------------------------------------------------------------- */
+
+static void te_port_pol3_pack_1000(u64 cir_kbps, u64 pir_kbps, u32 burst_bytes,
+				   u32 words[3], u64 *cir_out, u64 *pir_out,
+				   u32 *cbs_out)
+{
+	struct rtl_te_policer_profile p;
+	u32 cir_m, cir_k, pir_m, pir_k, min_bs, cbs;
+
+	cir_kbps = clamp_t(u64, cir_kbps, 1ULL, 65535999ULL);
+	pir_kbps = clamp_t(u64, max(pir_kbps, cir_kbps), 1ULL, 65535999ULL);
+	cir_m = div_u64(cir_kbps, 1000ULL);
+	cir_k = (u32)(cir_kbps - (u64)cir_m * 1000ULL);
+	pir_m = div_u64(pir_kbps, 1000ULL);
+	pir_k = (u32)(pir_kbps - (u64)pir_m * 1000ULL);
+	min_bs = max_t(u32, 1u, (max(cir_m, pir_m) + 511u) >> 9);
+	cbs = clamp_t(u32, DIV_ROUND_UP(burst_bytes ?: 65536u, 256u),
+		      min_bs, L3TE_POL_BURST_MAX);
+
+	p.cir_lo = (u16)cir_k;
+	p.cir_hi = (u16)cir_m;
+	p.cbs = (u16)cbs;
+	p.pir_lo = (u16)pir_k;
+	p.pir_hi = (u16)pir_m;
+	p.pbs = (u16)cbs;
+	te_policer_pack(&p, words);
+
+	*cir_out = cir_kbps;
+	*pir_out = pir_kbps;
+	*cbs_out = cbs;
+}
+
+static void te_port_pol3_sync_bank0_locked(struct rtl_te_flow *te)
+{
+	bool any_active = false, any_dual = false;
+	u32 reg = L3TE_POL_FLOW3_CFG(0);
+	u32 cfg, want_type;
+	unsigned int i;
+
+	for (i = 0; i < RTL_TE_PORT_POL3_SLOTS; i++) {
+		if (!te->port_pol3[i].active)
+			continue;
+		any_active = true;
+		if (te->port_pol3[i].dual_rate)
+			any_dual = true;
+	}
+
+	want_type = !any_active ? L3TE_POL_CFG_TYPE_OFF :
+		    (any_dual ? L3TE_POL_CFG_TYPE_TRTCM : L3TE_POL_CFG_TYPE_ON);
+	cfg = te_read(te, reg);
+	if ((cfg & (L3TE_POL_CFG_TYPE | L3TE_POL_CFG_RATE_MODE)) != want_type)
+		te_write(te, reg,
+			 (cfg & ~(L3TE_POL_CFG_TYPE | L3TE_POL_CFG_RATE_MODE)) |
+			 want_type);
+}
+
+static int te_port_pol3_bank0_init(struct rtl_te_flow *te)
+{
+	u32 sentinel[3];
+	unsigned long flags;
+	unsigned int idx;
+	int ret;
+
+	if (READ_ONCE(te->pol3_bank0_inited))
+		return 0;
+
+	te_policer_sentinel(sentinel);
+	for (idx = 0; idx < L3TE_POL_BANK_SLOTS; idx++) {
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+					   L3TE_POL_FLOW3_IDX_BITS, idx,
+					   sentinel);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+
+	spin_lock_irqsave(&te->lock, flags);
+	WRITE_ONCE(te->pol3_bank0_inited, true);
+	spin_unlock_irqrestore(&te->lock, flags);
+	return 0;
+}
+
+int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
+			 bool enable, u64 cir_kbps, u64 pir_kbps,
+			 u32 burst_bytes)
+{
+	unsigned int slot = RTL_TE_PORT_POL3_BASE + port_id;
+	u64 eff_cir = 0, eff_pir = 0;
+	u32 words[3], eff_cbs = 0;
+	unsigned long flags;
+	int ret;
+
+	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -EINVAL;
+
+	if (enable) {
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_group_depth_ready(te);
+		if (!ret)
+			ret = te_policer_ready(te);
+		spin_unlock_irqrestore(&te->lock, flags);
+		if (ret)
+			return ret;
+
+		ret = te_port_pol3_bank0_init(te);
+		if (ret)
+			return ret;
+
+		te_port_pol3_pack_1000(cir_kbps, pir_kbps, burst_bytes, words,
+				       &eff_cir, &eff_pir, &eff_cbs);
+
+		spin_lock_irqsave(&te->lock, flags);
+		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+					   L3TE_POL_FLOW3_IDX_BITS, slot,
+					   words);
+		if (!ret) {
+			te->port_pol3[port_id].active = true;
+			te->port_pol3[port_id].dual_rate = eff_pir > eff_cir;
+			te->port_pol3[port_id].cir_kbps = eff_cir;
+			te->port_pol3[port_id].pir_kbps = eff_pir;
+			te->port_pol3[port_id].cbs = eff_cbs;
+			te_port_pol3_sync_bank0_locked(te);
+		}
+		spin_unlock_irqrestore(&te->lock, flags);
+		return ret;
+	}
+
+	te_policer_sentinel(words);
+	spin_lock_irqsave(&te->lock, flags);
+	if (!te->port_pol3[port_id].active) {
+		spin_unlock_irqrestore(&te->lock, flags);
+		return 0;
+	}
+	ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+				   L3TE_POL_FLOW3_IDX_BITS, slot, words);
+	if (!ret) {
+		memset(&te->port_pol3[port_id], 0,
+		       sizeof(te->port_pol3[port_id]));
+		te_port_pol3_sync_bank0_locked(te);
+	}
+	spin_unlock_irqrestore(&te->lock, flags);
+	return ret;
+}
+
+int rtl_te_port_pol3_slot(struct rtl_te_flow *te, unsigned int port_id,
+			  u8 *slot)
+{
+	unsigned long flags;
+	bool active;
+
+	if (!te || !slot || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -ENOENT;
+
+	spin_lock_irqsave(&te->lock, flags);
+	active = te->port_pol3[port_id].active;
+	spin_unlock_irqrestore(&te->lock, flags);
+	if (!active)
+		return -ENOENT;
+
+	*slot = RTL_TE_PORT_POL3_BASE + port_id;
+	return 0;
+}
+
+int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
+			  u32 *type, u64 *cir_kbps, u64 *pir_kbps,
+			  u32 *cbs, u32 *pbs, u8 *slot)
+{
+	unsigned int hw_slot = RTL_TE_PORT_POL3_BASE + port_id;
+	struct rtl_te_policer_profile p;
+	u32 words[3], bank_type;
+	unsigned long flags;
+	int ret = 0;
+
+	if (type)
+		*type = 0;
+	if (cir_kbps)
+		*cir_kbps = 0;
+	if (pir_kbps)
+		*pir_kbps = 0;
+	if (cbs)
+		*cbs = 0;
+	if (pbs)
+		*pbs = 0;
+	if (slot)
+		*slot = 0;
+
+	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
+		return -EINVAL;
+
+	spin_lock_irqsave(&te->lock, flags);
+	bank_type = te_read(te, L3TE_POL_FLOW3_CFG(hw_slot)) & L3TE_POL_CFG_TYPE;
+	if (bank_type && te->port_pol3[port_id].active) {
+		ret = te_pol_profile_read(te, L3TE_POL_FLOW3_ACC,
+					  L3TE_POL_FLOW3_IDX_BITS, hw_slot,
+					  words);
+		if (!ret && !te_policer_idle(words)) {
+			te_policer_unpack(words, &p);
+			if (type)
+				*type = bank_type;
+			if (cir_kbps)
+				*cir_kbps = (u64)p.cir_hi * 1000ULL + p.cir_lo;
+			if (pir_kbps)
+				*pir_kbps = (u64)p.pir_hi * 1000ULL + p.pir_lo;
+			if (cbs)
+				*cbs = p.cbs;
+			if (pbs)
+				*pbs = p.pbs;
+			if (slot)
+				*slot = hw_slot;
+		}
 	}
 	spin_unlock_irqrestore(&te->lock, flags);
 	return ret;

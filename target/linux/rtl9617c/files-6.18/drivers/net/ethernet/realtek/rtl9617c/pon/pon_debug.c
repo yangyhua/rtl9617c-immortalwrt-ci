@@ -361,10 +361,10 @@ static int pon_omci_show(struct seq_file *m, void *unused)
 		   pon->omci_master_key_valid, pon->xgpon_key_ready,
 		   pon->xgpon_key_state, pon->xgpon_active_key + 1, pon->xgpon_key_reports);
 	if (pon_event_last(PON_EV_OMCI_RX, &ev))
-		seq_printf(m, "last_rx type=%u tid=%u len=%u t_ms=%llu\n",
+		seq_printf(m, "last_rx type=0x%02x tid=0x%04x len=%u t_ms=%llu\n",
 			   ev.a, ev.b, ev.c, div_u64(ev.ns, NSEC_PER_MSEC));
 	if (pon_event_last(PON_EV_OMCI_TX, &ev))
-		seq_printf(m, "last_tx type=%u tid=%u len=%u t_ms=%llu\n",
+		seq_printf(m, "last_tx type=0x%02x tid=0x%04x len=%u t_ms=%llu\n",
 			   ev.a, ev.b, ev.c, div_u64(ev.ns, NSEC_PER_MSEC));
 	return 0;
 }

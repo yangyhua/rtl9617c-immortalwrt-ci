@@ -12,6 +12,9 @@
 #include "pon/pon_debug.h"
 #include "pon/itu/gpon_hw.h"
 
+#define RTL_GPON_DRAIN_FLUSH_RETRIES	3
+#define RTL_GPON_RECOVERY_RETRIES	40
+
 static unsigned int rtl_gpon_read(void *context, unsigned int reg)
 {
 	return readl(((struct rtl9617c_pon *)context)->mac + reg);
@@ -85,16 +88,20 @@ static int rtl_gpon_drain_count(struct rtl9617c_pon *pon, unsigned int queue)
 	return 0;
 }
 
-static int rtl_gpon_drain_probe(struct rtl9617c_pon *pon)
+static int rtl_gpon_drain_probe(struct rtl9617c_pon *pon, unsigned int queue)
 {
 	static const u8 header[16] = {0, 1, 2, 3, 4, 5, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x81, 0, 1, 0x40};
 	struct rtl_gpon_drain *drain = &pon->gpon_drain;
 	struct rtl9617c_ni_frame frame = {
 		.header_high = BIT(13) | (8 << 18),
-		.header_low = BIT(29) | (17 << 9) | ((32 + drain->port) << 3) | drain->probe,
+		.header_low = BIT(29) | (17 << 9) |
+			      ((32 + drain->port) << 3) | queue,
 	};
-	struct sk_buff *skb = alloc_skb(64, GFP_KERNEL);
+	struct sk_buff *skb;
 
+	if (!pon->omci_device || !netif_running(pon->omci_device))
+		return -ENODEV;
+	skb = alloc_skb(64, GFP_KERNEL);
 	if (!skb)
 		return -ENOMEM;
 	/* The original initializes only16 bytes of its64-byte flush probe. */
@@ -112,7 +119,7 @@ static int rtl_gpon_drain_run(struct rtl9617c_pon *pon)
 {
 	struct rtl_gpon_drain *drain = &pon->gpon_drain;
 	u32 status;
-	unsigned int reg, shift;
+	unsigned int reg, shift, mask, set;
 	int ret;
 
 	for (;;) switch (drain->phase) {
@@ -128,6 +135,8 @@ static int rtl_gpon_drain_run(struct rtl9617c_pon *pon)
 			writel(0, pon->mac + VALID_VOQ0 - i * 4);
 		udelay(250);
 		drain->port = 0;
+		drain->flush_retries = 0;
+		pon->gpon_recovery_retries = 0;
 		drain->phase = RTL_GPON_DRAIN_INVALIDATE;
 		break;
 	case RTL_GPON_DRAIN_INVALIDATE:
@@ -158,35 +167,49 @@ static int rtl_gpon_drain_run(struct rtl9617c_pon *pon)
 		ret = rtl_gpon_drain_alloc(pon, false);
 		if (ret) return ret;
 		msleep(1);
-		drain->probe = 8;
+		drain->probe_mask = 0;
 		for (unsigned int i = 0; i < 8; i++) {
 			ret = rtl_gpon_drain_count(pon, i);
 			if (ret) return ret;
-			if (drain->bytes[i] && !drain->packets[i]) drain->probe = i;
+			if (drain->bytes[i] && !drain->packets[i])
+				drain->probe_mask |= BIT(i);
 		}
 		drain->phase = RTL_GPON_DRAIN_PROBE;
 		break;
 	case RTL_GPON_DRAIN_PROBE:
-		if (drain->probe < 8) {
-			reg = 0x81bc - drain->port / 4 * 4;
-			rtl_pon_update(pon->mac + reg, BIT(drain->port % 4 * 8 + drain->probe),
-				BIT(drain->port % 4 * 8 + drain->probe));
-			ret = rtl_gpon_drain_probe(pon);
-			if (ret) {
-				rtl_pon_update(pon->mac + reg, BIT(drain->port % 4 * 8 + drain->probe), 0);
-				return ret;
-			}
+		reg = 0x81bc - drain->port / 4 * 4;
+		shift = drain->port % 4 * 8;
+		set = 0;
+		for (unsigned int q = 0; q < 8; q++) {
+			if (!(drain->probe_mask & BIT(q)))
+				continue;
+			mask = BIT(shift + q);
+			rtl_pon_update(pon->mac + reg, mask, mask);
+			set |= mask;
+			ret = rtl_gpon_drain_probe(pon, q);
+			if (!ret)
+				continue;
+			rtl_pon_update(pon->mac + reg, set, 0);
+			return ret;
 		}
 		drain->phase = RTL_GPON_DRAIN_PROBE_WAIT;
 		break;
 	case RTL_GPON_DRAIN_PROBE_WAIT:
-		if (drain->probe < 8) {
+		if (drain->probe_mask) {
 			msleep(1);
-			ret = rtl_gpon_drain_count(pon, drain->probe);
-			if (ret) return ret;
-			if (drain->bytes[drain->probe] && !drain->packets[drain->probe]) return -EAGAIN;
+			for (unsigned int q = 0; q < 8; q++) {
+				if (!(drain->probe_mask & BIT(q)))
+					continue;
+				ret = rtl_gpon_drain_count(pon, q);
+				if (ret)
+					return ret;
+				if (drain->bytes[q] && !drain->packets[q])
+					return -EAGAIN;
+			}
 			reg = 0x81bc - drain->port / 4 * 4;
-			rtl_pon_update(pon->mac + reg, BIT(drain->port % 4 * 8 + drain->probe), 0);
+			shift = drain->port % 4 * 8;
+			mask = (u32)drain->probe_mask << shift;
+			rtl_pon_update(pon->mac + reg, mask, 0);
 		}
 		drain->queue = 0;
 		drain->phase = RTL_GPON_DRAIN_QUEUE;
@@ -225,9 +248,25 @@ static int rtl_gpon_drain_run(struct rtl9617c_pon *pon)
 		if (ret) return ret;
 		ret = rtl_gpon_drain_count(pon, drain->queue);
 		if (ret) return ret;
-		if (drain->bytes[drain->queue] || drain->packets[drain->queue]) return -EIO;
-		drain->phase = RTL_GPON_DRAIN_RESTORE;
-		break;
+		if (!drain->bytes[drain->queue] &&
+		    !drain->packets[drain->queue]) {
+			drain->flush_retries = 0;
+			drain->phase = RTL_GPON_DRAIN_RESTORE;
+			break;
+		}
+		if (drain->flush_retries < RTL_GPON_DRAIN_FLUSH_RETRIES) {
+			drain->flush_retries++;
+			drain->phase = RTL_GPON_DRAIN_FLUSH;
+			return -EAGAIN;
+		}
+		if (drain->flush_retries == RTL_GPON_DRAIN_FLUSH_RETRIES) {
+			dev_err(pon->dev,
+				"GPON drain port %u queue %u still occupied; "
+				"after %u flushes\n", drain->port,
+				drain->queue, drain->flush_retries);
+			drain->flush_retries++;
+		}
+		return -EIO;
 	case RTL_GPON_DRAIN_RESTORE:
 		ret = rtl_gpon_drain_map(pon, true);
 		if (ret) return ret;
@@ -239,6 +278,7 @@ static int rtl_gpon_drain_run(struct rtl9617c_pon *pon)
 		ret = rtl_gpon_drain_alloc(pon, true);
 		if (ret) return ret;
 		drain->port++;
+		pon->gpon_recovery_retries = 0;
 		drain->phase = RTL_GPON_DRAIN_PORT;
 		break;
 	case RTL_GPON_DRAIN_RESET:
@@ -587,10 +627,20 @@ void rtl_pon_gpon_recovery(struct work_struct *work)
 		ret = rtl_gpon_omcc_restore(pon);
 	pon->gpon_activation_error = ret;
 	if (ret) {
+		bool omci_up = pon->omci_device &&
+			       netif_running(pon->omci_device);
+
+		if (omci_up &&
+		    pon->gpon_recovery_retries < RTL_GPON_RECOVERY_RETRIES)
+			pon->gpon_recovery_retries++;
+		if (omci_up &&
+		    pon->gpon_recovery_retries >= RTL_GPON_RECOVERY_RETRIES)
+			goto escalate;
 		schedule_delayed_work(&pon->gpon_recovery_work, HZ);
 	} else {
 		u32 onu = readl(pon->mac + RTL_GPON_60BC), port = readl(pon->mac + RTL_GPON_60C8);
 
+		pon->gpon_recovery_retries = 0;
 		pon->gpon_drain.phase = RTL_GPON_DRAIN_IDLE;
 		pon->gpon_recover = false;
 		if (pon->gpon_omcc_ready && ((onu >> 16) & 7) == 4 &&
@@ -602,6 +652,28 @@ void rtl_pon_gpon_recovery(struct work_struct *work)
 		rtl_pon_itu_carrier(pon);
 		rtl_pon_update(pon->top_irq + 4, BIT(0), BIT(0));
 	}
+	goto unlock;
+escalate:
+	dev_err(pon->dev,
+		"GPON drain stalled at phase %u (%d) after %u passes; "
+		"restarting GPON\n",
+		pon->gpon_drain.phase, ret, pon->gpon_recovery_retries);
+	pon->gpon_recovery_retries = 0;
+	mutex_unlock(&pon->lock);
+	ret = rtl_pon_gpon_prepare_locked(pon);
+	if (!ret)
+		ret = rtl_pon_pdc_configure_locked(pon);
+	if (!ret)
+		ret = rtl_pon_puc_configure_locked(pon);
+	if (!ret)
+		ret = rtl_pon_gpon_activation_locked(pon, true);
+	pon->gpon_activation_error = ret;
+	mutex_unlock(&pon->control_lock);
+	pon_event_at(pon, PON_EV_GPON_STATE, 1, (u32)ret, pon->gpon_omcc_onu_id,
+		     (u32)pon->gpon_drain.phase);
+	pon_dbg("gpon state exit: ret=%d onu_id=%u\n", ret,
+		pon->gpon_omcc_onu_id);
+	return;
 unlock:
 	pon_event_at(pon, PON_EV_GPON_STATE, 1, (u32)ret, pon->gpon_omcc_onu_id,
 		     (u32)pon->gpon_drain.phase);
@@ -610,7 +682,6 @@ unlock:
 	mutex_unlock(&pon->lock);
 	mutex_unlock(&pon->control_lock);
 }
-
 
 static ssize_t gpon_identity_write(struct file *file, struct kobject *kobj,
 				   const struct bin_attribute *attr, char *buf,

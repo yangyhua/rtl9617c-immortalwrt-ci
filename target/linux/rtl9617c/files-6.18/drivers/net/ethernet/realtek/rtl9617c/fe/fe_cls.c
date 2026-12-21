@@ -29,6 +29,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#include "../ni/ni_te_flow.h"
 #include "fe_priv.h"
 #include "fe_cls.h"
 
@@ -159,7 +160,19 @@ struct rtl_fe_cls_rule {
 
 struct rtl_fe_cls_state {
 	struct rtl_fe_cls_rule rules[RTL_FE_CLS_PROFILES][RTL_FE_CLS_USER_ROWS];
+	u8 port_pol3_slot[RTL_FE_CLS_PORT_POL3_SLOTS];
 };
+
+static inline unsigned int cls_profile_user_rows(u8 profile)
+{
+	return profile ? RTL_FE_CLS_LAN_USER_ROWS : RTL_FE_CLS_USER_ROWS;
+}
+
+static inline unsigned int cls_port_pol3_hw_row(unsigned int port_id)
+{
+	return RTL_FE_CLS_KEY_PROFILE_ENTRIES + RTL_FE_CLS_USER_BASE +
+	       RTL_FE_CLS_LAN_USER_ROWS + 2U * port_id;
+}
 
 static inline void cls_bits_set(u32 *words, unsigned int bit,
 				unsigned int width, u32 val)
@@ -541,7 +554,7 @@ static int cls_hw_install_locked(struct rtl_fe *fe, u8 profile,
 	cls_pack_fib2(fib0, fib1, r);
 
 	if (r->key_type == CLS_KEY_TYPE_FULL) {
-		if ((row & 1U) || slot + 1 >= RTL_FE_CLS_USER_ROWS)
+		if ((row & 1U) || slot + 1 >= cls_profile_user_rows(profile))
 			return -EINVAL;
 		cls_pack_full(even, odd, r);
 		fib_idx = rtl_fe_cls_dual_fib_index(row);
@@ -589,7 +602,7 @@ static int cls_hw_remove_locked(struct rtl_fe *fe, u8 profile,
 	int ret;
 
 	if (!st || profile >= RTL_FE_CLS_PROFILES ||
-	    slot >= RTL_FE_CLS_USER_ROWS)
+	    slot >= cls_profile_user_rows(profile))
 		return -EINVAL;
 
 	r = &st->rules[profile][slot];
@@ -996,38 +1009,45 @@ static int cls_cmd_add(struct rtl_fe *fe, char *cursor)
 	}
 
 	mutex_lock(&fe->lock);
-	if (req_slot >= 0) {
-		slot = req_slot;
-		if (r.key_type == CLS_KEY_TYPE_FULL) {
-			if ((cls_hw_row(r.profile, slot) & 1U) ||
-			    slot + 1 >= RTL_FE_CLS_USER_ROWS ||
-			    st->rules[r.profile][slot].active ||
-			    st->rules[r.profile][slot + 1].active) {
+	{
+		unsigned int max_rows = cls_profile_user_rows(r.profile);
+
+		if (req_slot >= 0) {
+			slot = req_slot;
+			if (r.key_type == CLS_KEY_TYPE_FULL) {
+				if ((cls_hw_row(r.profile, slot) & 1U) ||
+				    slot + 1 >= max_rows ||
+				    st->rules[r.profile][slot].active ||
+				    st->rules[r.profile][slot + 1].active) {
+					mutex_unlock(&fe->lock);
+					return -EBUSY;
+				}
+			} else if (slot >= max_rows) {
+				mutex_unlock(&fe->lock);
+				return -EINVAL;
+			} else if (st->rules[r.profile][slot].active) {
 				mutex_unlock(&fe->lock);
 				return -EBUSY;
 			}
-		} else if (st->rules[r.profile][slot].active) {
-			mutex_unlock(&fe->lock);
-			return -EBUSY;
-		}
-	} else if (r.key_type == CLS_KEY_TYPE_FULL) {
-		for (slot = 0; slot + 1 < RTL_FE_CLS_USER_ROWS; slot += 2) {
-			if (!st->rules[r.profile][slot].active &&
-			    !st->rules[r.profile][slot + 1].active)
-				break;
-		}
-		if (slot + 1 >= RTL_FE_CLS_USER_ROWS) {
-			mutex_unlock(&fe->lock);
-			return -ENOSPC;
-		}
-	} else {
-		for (slot = 0; slot < RTL_FE_CLS_USER_ROWS; slot++) {
-			if (!st->rules[r.profile][slot].active)
-				break;
-		}
-		if (slot >= RTL_FE_CLS_USER_ROWS) {
-			mutex_unlock(&fe->lock);
-			return -ENOSPC;
+		} else if (r.key_type == CLS_KEY_TYPE_FULL) {
+			for (slot = 0; slot + 1 < max_rows; slot += 2) {
+				if (!st->rules[r.profile][slot].active &&
+				    !st->rules[r.profile][slot + 1].active)
+					break;
+			}
+			if (slot + 1 >= max_rows) {
+				mutex_unlock(&fe->lock);
+				return -ENOSPC;
+			}
+		} else {
+			for (slot = 0; slot < max_rows; slot++) {
+				if (!st->rules[r.profile][slot].active)
+					break;
+			}
+			if (slot >= max_rows) {
+				mutex_unlock(&fe->lock);
+				return -ENOSPC;
+			}
 		}
 	}
 
@@ -1063,7 +1083,9 @@ static int cls_cmd_flush(struct rtl_fe *fe, const char *which)
 
 	mutex_lock(&fe->lock);
 	for (p = p_start; p < p_end; p++) {
-		for (slot = 0; slot < RTL_FE_CLS_USER_ROWS; slot++) {
+		unsigned int max_rows = cls_profile_user_rows(p);
+
+		for (slot = 0; slot < max_rows; slot++) {
 			if (fe->cls->rules[p][slot].active &&
 			    !fe->cls->rules[p][slot].is_tail)
 				cls_hw_remove_locked(fe, p, slot);
@@ -1122,21 +1144,32 @@ static int rtl_fe_cls_show(struct seq_file *s, void *unused)
 	struct rtl_fe *fe = s->private;
 	struct rtl_fe_cls_state *st = fe->cls;
 	unsigned int p, slot, used[RTL_FE_CLS_PROFILES] = { 0 };
+	unsigned int port_pol3_used = 0;
 
 	if (!st)
 		return -ENODEV;
 
 	mutex_lock(&fe->lock);
-	for (p = 0; p < RTL_FE_CLS_PROFILES; p++)
-		for (slot = 0; slot < RTL_FE_CLS_USER_ROWS; slot++)
+	for (p = 0; p < RTL_FE_CLS_PROFILES; p++) {
+		unsigned int max_rows = cls_profile_user_rows(p);
+
+		for (slot = 0; slot < max_rows; slot++)
 			if (st->rules[p][slot].active)
 				used[p]++;
+	}
+	for (slot = 0; slot < RTL_FE_CLS_PORT_POL3_SLOTS; slot++)
+		if (st->port_pol3_slot[slot])
+			port_pol3_used++;
 
-	seq_printf(s, "wan_rows=%u/%u lan_rows=%u/%u reserved_tunnel_rows=0..15,128..143\n",
-		   used[0], RTL_FE_CLS_USER_ROWS, used[1], RTL_FE_CLS_USER_ROWS);
+	seq_printf(s, "wan_rows=%u/%u lan_rows=%u/%u reserved_tunnel_rows=0..15,128..143 port_pol3_rows=242..255(%u)\n",
+		   used[0], cls_profile_user_rows(0),
+		   used[1], cls_profile_user_rows(1),
+		   port_pol3_used);
 
 	for (p = 0; p < RTL_FE_CLS_PROFILES; p++) {
-		for (slot = 0; slot < RTL_FE_CLS_USER_ROWS; slot++) {
+		unsigned int max_rows = cls_profile_user_rows(p);
+
+		for (slot = 0; slot < max_rows; slot++) {
 			const struct rtl_fe_cls_rule *r = &st->rules[p][slot];
 
 			if (!r->active || r->is_tail)
@@ -1194,6 +1227,13 @@ static int rtl_fe_cls_show(struct seq_file *s, void *unused)
 				seq_printf(s, " smac=%pM", r->smac);
 			seq_putc(s, '\n');
 		}
+	}
+	for (slot = 0; slot < RTL_FE_CLS_PORT_POL3_SLOTS; slot++) {
+		if (!st->port_pol3_slot[slot])
+			continue;
+		seq_printf(s, "port_pol3 profile=lan hw_row=%u lspid=%u pol3=%u rslt=2 pri=0\n",
+			   cls_port_pol3_hw_row(slot), slot,
+			   st->port_pol3_slot[slot]);
 	}
 	mutex_unlock(&fe->lock);
 	return 0;
@@ -1276,6 +1316,110 @@ static const struct file_operations rtl_fe_cls_fops = {
 	.release = single_release,
 };
 
+/*
+ * Install or clear a pure-POL3 CLS catch-all pair (rslt_type=2, pri=0, FULL
+ * key matching only physical lspid) in the reserved LAN rows 242..255.
+ * Because FIB2 sets only Group 22 (POL23_VLD/POL3_EN/POL3_ID) and leaves
+ * dpid/stage2/t2_ctrl/pol1/cos/dscp unset, rslt_type=2 merges cleanly with
+ * default FIB (0), user CLS (1), and tunnel decap/override (3), ensuring
+ * L3FE-miss / CPU-trapped frames from a policed Ethernet port also hit POL3.
+ */
+static int cls_port_pol3_write_locked(struct rtl_fe *fe, unsigned int port_id,
+				      u8 pol3_slot)
+{
+	struct rtl_fe_cls_rule r = {
+		.profile = 1,
+		.key_type = CLS_KEY_TYPE_FULL,
+		.pri = 0,
+		.rslt_type = 2,
+		.l4_port_mode = 7,
+		.has_lspid = true,
+		.lspid = port_id,
+	};
+	u32 even[RTL_FE_CLS_KEY_WORDS], odd[RTL_FE_CLS_KEY_WORDS];
+	u32 zero[RTL_FE_CLS_KEY_WORDS] = { 0 };
+	u32 fib[RTL_FE_CLASSIFIER_WORDS * 2] = { 0 };
+	unsigned int row = cls_port_pol3_hw_row(port_id);
+	unsigned int fib_idx = rtl_fe_cls_dual_fib_index(row);
+	int ret;
+
+	cls_pack_full(even, odd, &r);
+	cls_bits_set(fib, CLS_FIB2_POL23_VLD_BIT, 1, 1);
+	cls_bits_set(fib, CLS_FIB2_POL3_EN_BIT, 1, 1);
+	cls_bits_set(fib, CLS_FIB2_POL3_ID_BIT, 6, pol3_slot & 0x3f);
+	cls_bits_set(fib, CLS_FIB2_MODE_BIT, 3, CLS_FIB2_MODE_VAL);
+
+	ret = rtl_fe_classifier_write(fe, fib_idx, fib);
+	if (ret)
+		return ret;
+	ret = rtl_fe_classifier_write(fe, fib_idx + 1,
+				      fib + RTL_FE_CLASSIFIER_WORDS);
+	if (ret)
+		return ret;
+	ret = rtl_fe_cls_key_write(fe, row + 1, odd);
+	if (ret)
+		return ret;
+	ret = rtl_fe_cls_key_write(fe, row, even);
+	if (ret) {
+		rtl_fe_cls_key_write(fe, row + 1, zero);
+		return ret;
+	}
+	return 0;
+}
+
+int rtl_fe_cls_port_pol3_sync_locked(struct rtl_fe *fe)
+{
+	struct rtl_fe_cls_state *st;
+	unsigned int port_id;
+	int ret = 0;
+
+	if (!fe || !fe->cls || !fe->te)
+		return 0;
+	st = fe->cls;
+
+	for (port_id = 0; port_id < RTL_FE_CLS_PORT_POL3_SLOTS; port_id++) {
+		u8 want_slot = 0;
+		int err;
+
+		if (!rtl_te_port_pol3_slot(fe->te, port_id, &want_slot)) {
+			if (st->port_pol3_slot[port_id] == want_slot)
+				continue;
+			err = cls_port_pol3_write_locked(fe, port_id,
+							 want_slot);
+		} else {
+			if (!st->port_pol3_slot[port_id])
+				continue;
+			err = rtl_fe_cls_clear_pair(fe,
+						    cls_port_pol3_hw_row(port_id));
+			want_slot = 0;
+		}
+		if (err) {
+			if (!ret)
+				ret = err;
+			continue;
+		}
+		st->port_pol3_slot[port_id] = want_slot;
+	}
+	return ret;
+}
+
+void rtl_fe_cls_port_pol3_clear_locked(struct rtl_fe *fe)
+{
+	struct rtl_fe_cls_state *st;
+	unsigned int port_id;
+
+	if (!fe || !fe->cls)
+		return;
+	st = fe->cls;
+
+	for (port_id = 0; port_id < RTL_FE_CLS_PORT_POL3_SLOTS; port_id++) {
+		if (!st->port_pol3_slot[port_id])
+			continue;
+		rtl_fe_cls_clear_pair(fe, cls_port_pol3_hw_row(port_id));
+		st->port_pol3_slot[port_id] = 0;
+	}
+}
+
 int rtl_fe_cls_init(struct rtl_fe *fe)
 {
 	fe->cls = kzalloc(sizeof(*fe->cls), GFP_KERNEL);
@@ -1287,6 +1431,9 @@ void rtl_fe_cls_exit(struct rtl_fe *fe)
 	if (!fe->cls)
 		return;
 	cls_cmd_flush(fe, "all");
+	mutex_lock(&fe->lock);
+	rtl_fe_cls_port_pol3_clear_locked(fe);
+	mutex_unlock(&fe->lock);
 	kfree(fe->cls);
 	fe->cls = NULL;
 }

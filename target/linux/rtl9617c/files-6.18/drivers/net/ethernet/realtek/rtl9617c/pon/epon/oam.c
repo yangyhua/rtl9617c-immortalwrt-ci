@@ -164,6 +164,8 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 	struct sk_buff *tx;
 	unsigned int llid;
 
+	if (!netlink_capable(skb, CAP_NET_ADMIN))
+		return;
 	if (skb->len < NLMSG_HDRLEN || !pskb_may_pull(skb, NLMSG_HDRLEN))
 		return;
 	nlh = nlmsg_hdr(skb);
@@ -172,7 +174,7 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 	    !pskb_may_pull(skb, nlh->nlmsg_len))
 		return;
 	msg = nlmsg_data(nlh);
-	if (msg->type != 2 || msg->length > 1522 ||
+	if (msg->type != 2 || msg->length < 15 || msg->length > 1522 ||
 	    nlh->nlmsg_len - NLMSG_HDRLEN - sizeof(*msg) < msg->length)
 		return;
 	llid = msg->llid & 31;
@@ -190,14 +192,17 @@ void rtl_oam_netlink_receive(struct sk_buff *skb)
 		dev_put(dev);
 		return;
 	}
-	tx = alloc_skb(msg->length, GFP_ATOMIC);
+	tx = alloc_skb(LL_RESERVED_SPACE(dev) + msg->length, GFP_ATOMIC);
 	if (!tx) {
 		dev_put(dev);
 		return;
 	}
+	skb_reserve(tx, LL_RESERVED_SPACE(dev));
 	skb_put_data(tx, msg->data, msg->length);
 	tx->dev = dev;
-	tx->protocol = htons(ETH_P_8021Q);
+	skb_reset_mac_header(tx);
+	skb_reset_network_header(tx);
+	tx->protocol = htons(ETH_P_SLOW);
 	dev_queue_xmit(tx);
 	dev_put(dev);
 }

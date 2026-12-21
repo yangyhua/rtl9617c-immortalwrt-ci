@@ -11,6 +11,7 @@
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/soc/realtek/taurus-soc.h>
 
 #define clk_mask(width)			((1U << (width)) - 1)
 
@@ -1183,6 +1184,7 @@ static void __init taurus_soc_clks_setup(struct device_node *np)
 		return;
 
 	spin_lock_init(&soc_clk_reg->regs_lock);
+	taurus_soc_syscon_init();
 	soc_clk_reg->glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
 	if (IS_ERR(soc_clk_reg->glb)) {
 		soc_clk_reg->glb = NULL;

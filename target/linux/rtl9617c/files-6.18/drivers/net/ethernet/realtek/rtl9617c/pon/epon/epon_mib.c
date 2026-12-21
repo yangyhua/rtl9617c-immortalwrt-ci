@@ -117,7 +117,6 @@ static void rtl_epon_mib_pm(unsigned long long total[RTL_EPON_MIB_COUNTERS],
 	pm[35] = tx[2];
 }
 
-
 int rtl_pon_epon_pm(struct rtl9617c_pon *pon, unsigned long long counters[37])
 {
 	const struct rtl_dq_io io = {pon, rtl_crypto_read, rtl_crypto_write, rtl_crypto_indirect};
@@ -207,21 +206,48 @@ static void rtl_pon_mib_work(struct work_struct *work)
 		}
 		mutex_unlock(&pon->lock);
 	} else if (pon->ni_dev) {
-		struct rtnl_link_stats64 raw = { };
+		struct rtnl_link_stats64 raw = { }, delta = { };
 
 		if (!rtl9617c_ni_port_mib_stats64(pon->ni_dev, 7, &raw)) {
-			if (pon->mib_valid && pon->mib_mode != mode)
+			if (pon->mib_valid && pon->mib_mode != mode) {
 				pon->mib_base = pon->mib_stats;
+				pon->mib_raw_base = raw;
+			}
 			pon->mib_mode = mode;
-			hw.rx_bytes = pon->mib_base.rx_bytes + raw.rx_bytes;
-			hw.rx_packets = pon->mib_base.rx_packets + raw.rx_packets;
-			hw.multicast = pon->mib_base.multicast + raw.multicast;
-			hw.rx_crc_errors = pon->mib_base.rx_crc_errors + raw.rx_crc_errors;
-			hw.rx_length_errors = pon->mib_base.rx_length_errors + raw.rx_length_errors;
-			hw.rx_errors = pon->mib_base.rx_errors + raw.rx_errors;
-			hw.tx_bytes = pon->mib_base.tx_bytes + raw.tx_bytes;
-			hw.tx_packets = pon->mib_base.tx_packets + raw.tx_packets;
-			hw.tx_errors = pon->mib_base.tx_errors + raw.tx_errors;
+			delta.rx_bytes = raw.rx_bytes -
+					 pon->mib_raw_base.rx_bytes;
+			delta.rx_packets = raw.rx_packets -
+					   pon->mib_raw_base.rx_packets;
+			delta.multicast = raw.multicast -
+					  pon->mib_raw_base.multicast;
+			delta.rx_crc_errors = raw.rx_crc_errors -
+					      pon->mib_raw_base.rx_crc_errors;
+			delta.rx_length_errors = raw.rx_length_errors -
+				 pon->mib_raw_base.rx_length_errors;
+			delta.rx_errors = raw.rx_errors -
+					  pon->mib_raw_base.rx_errors;
+			delta.tx_bytes = raw.tx_bytes -
+					 pon->mib_raw_base.tx_bytes;
+			delta.tx_packets = raw.tx_packets -
+					   pon->mib_raw_base.tx_packets;
+			delta.tx_errors = raw.tx_errors -
+					  pon->mib_raw_base.tx_errors;
+			hw.rx_bytes = pon->mib_base.rx_bytes + delta.rx_bytes;
+			hw.rx_packets = pon->mib_base.rx_packets +
+					delta.rx_packets;
+			hw.multicast = pon->mib_base.multicast +
+				       delta.multicast;
+			hw.rx_crc_errors = pon->mib_base.rx_crc_errors +
+					   delta.rx_crc_errors;
+			hw.rx_length_errors = pon->mib_base.rx_length_errors +
+					      delta.rx_length_errors;
+			hw.rx_errors = pon->mib_base.rx_errors +
+				       delta.rx_errors;
+			hw.tx_bytes = pon->mib_base.tx_bytes + delta.tx_bytes;
+			hw.tx_packets = pon->mib_base.tx_packets +
+					delta.tx_packets;
+			hw.tx_errors = pon->mib_base.tx_errors +
+				       delta.tx_errors;
 			ok = true;
 		}
 	}

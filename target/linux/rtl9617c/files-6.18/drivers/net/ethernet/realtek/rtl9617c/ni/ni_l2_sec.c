@@ -676,13 +676,13 @@ static int specpkt_show(struct seq_file *s, void *unused)
 	unsigned int spb, t, tbl;
 
 	mutex_lock(&l2sec.lock);
-	det = rtl_ni_read(ni, L2FE_PP_SPCL_PKT_DET_CTRL);
+	det = rtl_ni_read(ni, L2FE_PP_PARSER_CTRL);
 	cap = rtl_ni_read(ni, L2FE_PP_SPCL_PKT_CAPTURE) & 0x1fu;
-	arp_ip = rtl_ni_read(ni, L2FE_PP_ARP_FILTER_IP);
-	arp_msk = rtl_ni_read(ni, L2FE_PP_ARP_FILTER_MASK);
+	arp_ip = rtl_ni_read(ni, L2FE_PP_ARP_FILTER_ADDR);
+	arp_msk = rtl_ni_read(ni, L2FE_PP_ARP_FILTER_MSK);
 
 	seq_printf(s, "specpkt: arp_filter=%u arp_ip=%pI4h arp_mask=%pI4h last_l2_type=%u det_ctrl=0x%08x\n",
-		   !!(det & L2FE_PP_SPCL_DET_ARP_FILTER_EN),
+		   !(det & L2FE_PP_PARSER_ARP_FILTER_DIS),
 		   &arp_ip, &arp_msk, cap, det);
 
 	seq_puts(s, "l2_spcl:\n");
@@ -848,8 +848,8 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 			goto out;
 		}
 		if (!strcmp(mode, "off") || !strcmp(mode, "0")) {
-			rtl_ni_rmw(ni, L2FE_PP_SPCL_PKT_DET_CTRL,
-				   L2FE_PP_SPCL_DET_ARP_FILTER_EN, 0);
+			rtl_ni_rmw(ni, L2FE_PP_PARSER_CTRL, 0,
+				   L2FE_PP_PARSER_ARP_FILTER_DIS);
 		} else if (!strcmp(mode, "on") || !strcmp(mode, "1")) {
 			u8 ip4[4], msk4[4];
 
@@ -859,10 +859,10 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 				ret = -EINVAL;
 				goto out;
 			}
-			rtl_ni_write(ni, L2FE_PP_ARP_FILTER_IP, get_unaligned_be32(ip4));
-			rtl_ni_write(ni, L2FE_PP_ARP_FILTER_MASK, get_unaligned_be32(msk4));
-			rtl_ni_rmw(ni, L2FE_PP_SPCL_PKT_DET_CTRL, 0,
-				   L2FE_PP_SPCL_DET_ARP_FILTER_EN);
+			rtl_ni_write(ni, L2FE_PP_ARP_FILTER_ADDR, get_unaligned_be32(ip4));
+			rtl_ni_write(ni, L2FE_PP_ARP_FILTER_MSK, get_unaligned_be32(msk4));
+			rtl_ni_rmw(ni, L2FE_PP_PARSER_CTRL,
+				   L2FE_PP_PARSER_ARP_FILTER_DIS, 0);
 		} else {
 			ret = -EINVAL;
 		}

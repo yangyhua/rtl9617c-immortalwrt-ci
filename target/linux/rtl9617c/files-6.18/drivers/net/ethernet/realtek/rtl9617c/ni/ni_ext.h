@@ -8,6 +8,8 @@
 #include <linux/phylink.h>
 #include <linux/skbuff.h>
 
+#include "rtl9617c_ni.h"
+
 struct rtl9617c_ni;
 struct rtl9617c_ni_port;
 
@@ -16,6 +18,8 @@ struct rtl9617c_ni_port;
 
 void rtl_ni_mib_p6_tick(struct rtl9617c_ni *ni);
 int rtl_ni_mib_p6_get_all(struct rtl9617c_ni *ni, u64 *dst);
+int rtl_ni_mib_p6_pm(struct rtl9617c_ni *ni,
+		     u64 counters[RTL9617C_NI_MIB_COUNTERS]);
 void rtl_ni_mib_p6_names(u8 **data);
 void rtl_ni_mib_record_ge(unsigned int port, const u64 *raw);
 void rtl_ni_get_stats64(struct net_device *dev,
@@ -30,11 +34,12 @@ int rtl_ni_eee_set(struct net_device *dev, struct ethtool_keee *eee);
 int rtl_ni_mac_enable_tx_lpi(struct phylink_config *config, u32 timer,
 			     bool tx_clk_stop);
 void rtl_ni_mac_disable_tx_lpi(struct phylink_config *config);
-void rtl_ni_eee_sync_link(struct rtl9617c_ni_port *port);
 
 /* QoS / Traffic Engine offload (implemented in ni_qos.c) */
 int rtl_ni_qos_setup_tc(struct rtl9617c_ni_port *port, enum tc_setup_type type,
 			void *type_data);
+int rtl_ni_qos_setup_pon_tc(struct rtl9617c_ni *ni, enum tc_setup_type type,
+			    void *type_data);
 struct tc_ets_qopt_offload;
 int rtl_ni_qos_ets_to_weights(const struct tc_ets_qopt_offload *qopt,
 			      u8 weights[8]);
