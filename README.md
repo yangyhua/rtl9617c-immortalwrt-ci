@@ -238,7 +238,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 `dev` 分支产出 **极简版固件**：面向全部 8 个设备的轻量发布，与 main 标准版的差异：
 
 - **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
-- **pon-control 打数据面与调试补丁**（`.github/patches/pon-control-data-plane.patch`，基线跟随上游 feed pin）：修复 PLOAM 分配 Alloc-ID 兼容、孤儿 T-CONT 上行路径合成，并支持 MIB 调试导出——设 `uci set pon.pon.log_verbose='1'` 并重启 PON 服务后，`pon-omcid` 会在 MIB 真正提交变更或首次 MIB Upload 后原子刷新 `/var/run/pon-omci-mib.txt`（LOID/密码与增强安全密钥材料均已脱敏），也可 `kill -USR2 $(pidof pon-omcid)` 按需抓拍；provisioning 摘要仅在内容变化时记入 syslog（默认关闭，零开销）。相关功能已提交上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)），合入后 dev 将同步移除补丁
+- **pon-control 不再打本地补丁**：原数据面/调试补丁（`.github/patches/pon-control-data-plane.patch`）已移除，相关改动（EPON 双口修复、`pon.log_verbose` + `SIGUSR2` 触发 MIB 导出并脱敏、原子写 `/var/run/pon-omci-mib.txt`）已合入上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)、[PR #3](https://github.com/crysister/rtl9617c-pon-control/pull/3)，rtl9617c-pon-control 0.11.0-r18）；dev 直接跟随上游 feed
 - 源码树与 main 保持同步（每日 04:00 的 `Sync Upstream` 在 main 合完上游后自动把 main 合并进 dev；也可在 dev 分支手动触发 `Sync Upstream` 立即合并 main）；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
 - 缓存不单独保存：构建时只读复用 main 的 `ccache`（最新滚动快照）/ `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
 - 每日 04:00 上游同步先合入 main，待 main 正式构建成功后由 `Dev Build After Main` 自动触发 dev 构建（`commit_note=sync-upstream`，此时 main 的最新缓存已保存，dev 只读还原命中率最高）；也支持手动触发或 `v*` tag（普通 push 只同步代码不编译），Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证
