@@ -223,6 +223,7 @@ jobs:
             echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
           fi
           # pon-control 数据面补丁：PLOAM 分配 Alloc-ID 兼容 + 孤儿 T-CONT 上行路径合成 + MIB 调试导出
+          # （复用 pon.log_verbose，SIGUSR2 按需抓拍，原子写 /var/run/pon-omci-mib.txt，敏感字段脱敏）
           ( cd feeds/rtl9617c/rtl9617c-pon-control && git apply "$GITHUB_WORKSPACE/.github/patches/pon-control-data-plane.patch" )
           ./scripts/feeds install -a
           # 默认主题：luci-theme-argon 自带 uci-defaults（30_luci-theme-argon），首次刷机自动把
