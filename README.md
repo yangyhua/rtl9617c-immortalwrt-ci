@@ -8,7 +8,7 @@
 - **同步后自动构建**：Sync Upstream 合并推送 main 后通过 workflow_dispatch API 自动触发标准版固件构建，同时把 main 合并推送 dev；**待 main 正式构建成功后，`Dev Build After Main` 自动 dispatch 极简版固件构建**（等 main 保存完最新缓存再编 dev，ccache 命中率更高），两分支全链路无人值守
 - **自动构建发布**：构建成功直接发布以日期为版本号的 Release（YYMMDD 格式，如 `261216`）
 - **标准版（main）**：单次编译产出全部 8 个设备，集成网络增强包、猫点饭主题与家庭网络仪表盘
-- **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题 + PON 管理页 + tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
+- **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题，仅额外添加 tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
 - **多层编译缓存**：main 保存 toolchain / host / ccache / Go 构建 / Go 模块缓存；dev 只读复用 main 的 toolchain / host / ccache，不重复占用仓库配额（详见 CI 工作流一节）
 
 ## 版本对比
@@ -16,7 +16,7 @@
 | 版本 | 分支 | 支持设备 | 默认主题 | 内置网络增强 | 发布形式 |
 |---|---|---|---|---|---|
 | **标准版** | `main` | 全部 8 个设备 | 猫点饭（保留 Argon 可切换） | smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard | `Release <日期>` |
-| **极简版** | `dev` | 全部 8 个设备 | Argon | 无（仅 PON 管理页 + tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
+| **极简版** | `dev` | 全部 8 个设备 | Argon | 无（仅 tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
 
 ## 支持设备
 
@@ -53,7 +53,6 @@
 | **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的 Argon/其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
 | **Argon 主题** (`luci-theme-argon`) | 备选 LuCI 主题（标准版保留可切换；极简版默认且唯一主题） | 官方 luci feed |
 | **tcpdump** | 命令行抓包（PON/网络调试用） | 官方 packages feed |
-| **PON 管理界面** (`luci-app-rtl9617c-pon`) | RTL9617C PON 状态/配置管理页 | 上游 rtl9617c feed |
 
 > **mosDNS 接入方式**：按 sbwml README 官方推荐，`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 直接克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突。Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。
 
@@ -80,7 +79,7 @@
 - `sha256sums` — SHA256 校验文件
 - `config-dev-all-devices.config` — 极简版编译配置（8 设备）
 
-> **极简版定位**：只保留能上网、能管理 PON、能抓包的最小 LuCI 环境（LuCI 简体中文 + Argon 主题 + `luci-app-rtl9617c-pon` + `tcpdump`），不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard 与猫点饭主题/仪表盘，也不含 Go 组件；适合偏好轻量稳定、只想当纯路由/PON 调试使用，或需要自行按需装包的用户。
+> **极简版定位**：只保留能上网、能抓包的最小 LuCI 环境（LuCI 简体中文 + Argon 主题 + `tcpdump`），不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard 与猫点饭主题/仪表盘，也不含 Go 组件；适合偏好轻量稳定、只想当纯路由/抓包调试使用，或需要自行按需装包的用户。
 
 登录地址：`192.168.1.1` / `immortalwrt.lan`，用户 `root`，无密码。
 
@@ -237,8 +236,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 
 `dev` 分支产出 **极简版固件**：面向全部 8 个设备的轻量发布，与 main 标准版的差异：
 
-- **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题 + PON 管理页（`luci-app-rtl9617c-pon`）+ `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
-- **pon-control 不再打本地补丁**：原数据面/调试补丁（`.github/patches/pon-control-data-plane.patch`）已移除，相关改动（EPON 双口修复、`pon.log_verbose` + `SIGUSR2` 触发 MIB 导出并脱敏、原子写 `/var/run/pon-omci-mib.txt`）已合入上游（[PR #2](https://github.com/crysister/rtl9617c-pon-control/pull/2)、[PR #3](https://github.com/crysister/rtl9617c-pon-control/pull/3)，rtl9617c-pon-control 0.11.0-r18）；dev 直接跟随上游 feed
+- **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题，仅额外添加 `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
 - 源码树与 main 保持同步（每日 04:00 的 `Sync Upstream` 在 main 合完上游后自动把 main 合并进 dev；也可在 dev 分支手动触发 `Sync Upstream` 立即合并 main）；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
 - 缓存不单独保存：构建时只读复用 main 的 `ccache`（最新滚动快照）/ `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
 - 每日 04:00 上游同步先合入 main，待 main 正式构建成功后由 `Dev Build After Main` 自动触发 dev 构建（`commit_note=sync-upstream`，此时 main 的最新缓存已保存，dev 只读还原命中率最高）；也支持手动触发或 `v*` tag（普通 push 只同步代码不编译），Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证
