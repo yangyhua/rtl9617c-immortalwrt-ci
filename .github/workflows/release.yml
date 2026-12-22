@@ -39,10 +39,11 @@ env:
 jobs:
   build:
     name: Build Dev Firmware
-    # dev 分支不自动构建：仅手动触发（Actions 页 Run workflow）或 v* tag 执行；
-    # push 到 dev 只同步代码，不触发编译发布
+    # dev 分支推送即构建（与 main 一致）；上游同步合并推送到 dev 后由 main 构建成功 dispatch 触发；
+    # 也支持 v* tag 与手动触发（Actions 页 Run workflow）
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/dev' ||
       startsWith(github.ref, 'refs/tags/v')
     # 固定 24.04：wfo/pe-offload 固件构建需要 clang-18/lld-18（Makefile 优先选用带版本号工具），
     # ubuntu-latest 只有 clang 20+，其 lld orphan-section 处理会导致 PE code overlaps mailbox 链接失败
