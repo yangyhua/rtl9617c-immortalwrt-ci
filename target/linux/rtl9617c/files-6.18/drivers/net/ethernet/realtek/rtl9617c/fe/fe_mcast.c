@@ -1376,6 +1376,15 @@ bool rtl_fe_mcast_is_data_mac(const u8 *mac)
 	return false;
 }
 
+/* All Wi-Fi interfaces share FE_SOURCE_WIFI.  An ARB MC FIB member
+ * selects a destination port but cannot select a Wi-Fi interface or peer.
+ */
+bool rtl_fe_mcast_can_replicate(const struct rtl_fe_port *port)
+{
+	return port && !port->wifi_id && port->source != FE_SOURCE_WIFI &&
+	       port->source < RTL_FE_MCAST_PORTS;
+}
+
 void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 {
 	struct switchdev_notifier_port_obj_info *info = ptr;
@@ -1427,11 +1436,15 @@ void rtl_fe_mcast_mdb_event(struct rtl_fe *fe, unsigned long event, void *ptr)
 		while (is_vlan_dev(dev))
 			dev = vlan_dev_real_dev(dev);
 
+		/* Count software destinations separately, even for registered
+		 * FE ports, so the whole group falls back when they join.
+		 */
 		mutex_lock(&fe->lock);
 		port = rtl_fe_port_find(fe, dev);
-		source = port ? port->source : RTL_FE_MCAST_PORTS;
+		is_hw = rtl_fe_mcast_can_replicate(port);
+		if (is_hw)
+			source = port->source;
 		mutex_unlock(&fe->lock);
-		is_hw = source < RTL_FE_MCAST_PORTS;
 	}
 
 	/* Scope MDB entries per bridge so a HOST_MDB on one bridge (e.g. an
@@ -1565,7 +1578,7 @@ void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev)
 	struct rtl_fe_mcast_group *group, *next;
 	struct rtl_fe_port *port;
 	struct rtl_fe_mcast *m;
-	unsigned int source;
+	unsigned int source = RTL_FE_MCAST_PORTS;
 	int dev_ifindex;
 
 	if (!fe || !fe->mcast || !dev)
@@ -1573,7 +1586,8 @@ void rtl_fe_mcast_port_gone(struct rtl_fe *fe, struct net_device *dev)
 	dev_ifindex = dev->ifindex;
 	mutex_lock(&fe->lock);
 	port = rtl_fe_port_find(fe, dev);
-	source = port ? port->source : RTL_FE_MCAST_PORTS;
+	if (rtl_fe_mcast_can_replicate(port))
+		source = port->source;
 	mutex_unlock(&fe->lock);
 
 	m = fe->mcast;

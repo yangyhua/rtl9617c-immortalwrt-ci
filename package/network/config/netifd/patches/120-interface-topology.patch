@@ -25,13 +25,14 @@ preserving update flags across serialized hotplug events.
  	const char *device;
 --- a/interface.c
 +++ b/interface.c
-@@ -531,6 +531,10 @@ interface_main_dev_cb(struct device_user *dep, enum device_event ev)
+@@ -531,6 +531,11 @@ interface_main_dev_cb(struct device_user *dep, enum device_event ev)
  	case DEV_EVENT_TOPO_CHANGE:
  		if (iface->renew)
  			interface_proto_event(iface->proto, PROTO_CMD_RENEW, false);
 +		if (iface->state == IFS_UP) {
-+			iface->updated = IUF_TOPOLOGY;
++			iface->updated |= IUF_TOPOLOGY;
 +			interface_event(iface, IFEV_UPDATE);
++			iface->updated &= ~IUF_TOPOLOGY;
 +		}
  		return;
  	default:
@@ -84,3 +85,14 @@ preserving update flags across serialized hotplug events.
  	if (current == iface) {
  		/* an event for iface is being processed */
  		if (!list_empty(&iface->hotplug_list)) {
+--- a/ubus.c
++++ b/ubus.c
+@@ -867,6 +867,8 @@ netifd_dump_status(struct interface *iface)
+ 				blobmsg_add_string(&b, NULL, "prefixes");
+ 			if (iface->updated & IUF_DATA)
+ 				blobmsg_add_string(&b, NULL, "data");
++			if (iface->updated & IUF_TOPOLOGY)
++				blobmsg_add_string(&b, NULL, "topology");
+ 
+ 			blobmsg_close_array(&b, a);
+ 		}

@@ -10,6 +10,7 @@
 #include <net/net_namespace.h>
 
 struct rtl_fe;
+struct rtl_fe_port;
 
 /* Software MCGID pool.  ca-ne.ko aal_sw_mcgid_alloc() linearly scans all
  * 1024 entries and has no reserved range (spec phase0-re3-dualhdr-mc-napt6
@@ -161,6 +162,7 @@ void rtl_fe_mcast_fib_unpack(const u32 words[RTL_FE_MCAST_FIB_WORDS],
 			     struct rtl_fe_mcast_fib_cfg *cfg);
 bool rtl_fe_mcast_is_data_mac(const u8 *mac);
 bool rtl_fe_mcast_hw_enabled(void);
+bool rtl_fe_mcast_can_replicate(const struct rtl_fe_port *port);
 bool rtl_fe_mcast_lookup_hw(struct rtl_fe *fe, const struct net *net,
 			    int br_ifindex, const u8 *addr, u16 vid,
 			    u16 *hw_index, u8 *port_count);

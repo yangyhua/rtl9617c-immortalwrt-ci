@@ -42,7 +42,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "earlycon console=ttyS0,115200n8 loglevel=7 clk_ignore_unused coherent_pool=1M";
+		bootargs = "earlycon console=ttyS0,115200n8 loglevel=7 ubi.fm_autoconvert=1 clk_ignore_unused";
 		rootdisk = <&ubi_rootdisk>;
 	};
 
@@ -73,6 +73,7 @@
 		};
 		tz@ffc0000 {
 			reg = <0 0x0ffc0000 0 0x40000>;
+			no-map;
 		};
 		/*
 		 * PE0/PE1 ATU windows shadow these physical DDR regions with PE
@@ -92,11 +93,6 @@
 	leds {
 		compatible = "gpio-leds";
 
-		internet {
-			label = "LED_PPP_G";
-			gpios = <&gpio_bank3 0 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
-		};
 		los {
 			label = "LED_LOS";
 			gpios = <&gpio_bank0 11 GPIO_ACTIVE_HIGH>;
@@ -109,26 +105,6 @@
 			label = "LED_PWR_G";
 			gpios = <&gpio_bank0 6 GPIO_ACTIVE_HIGH>;
 			default-state = "on";
-		};
-		lan1 {
-			label = "LED_EPHY0";
-			gpios = <&gpio_bank3 6 GPIO_ACTIVE_HIGH>;
-		};
-		lan2 {
-			label = "LED_EPHY1";
-			gpios = <&gpio_bank3 7 GPIO_ACTIVE_HIGH>;
-		};
-		lan3 {
-			label = "LED_EPHY2";
-			gpios = <&gpio_bank3 1 GPIO_ACTIVE_HIGH>;
-		};
-		lan4 {
-			label = "LED_EPHY3";
-			gpios = <&gpio_bank3 4 GPIO_ACTIVE_HIGH>;
-		};
-		wps {
-			label = "LED_WPS_G";
-			gpios = <&gpio_bank3 2 GPIO_ACTIVE_HIGH>;
 		};
 	};
 
@@ -149,12 +125,7 @@
 		};
 		wifi {
 			label = "wifi";
-			/*
-			 * Stock firmware maps this key to 0xee, which is
-			 * KEY_WLAN in Linux (there is no KEY_WIFI symbol).
-			 * TYFZA1 uses KEY_RFKILL here instead.
-			 */
-			linux,code = <KEY_WLAN>;
+			linux,code = <KEY_RFKILL>;
 			gpios = <&gpio_bank3 15 GPIO_ACTIVE_LOW>;
 			debounce-interval = <60>;
 		};
@@ -292,11 +263,13 @@
 		 * LED stays on for as long as the interface is up.
 		 */
 		leds {
-			wifi_led {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
 				reg = <8>;
 				label = "LED_WLAN_5G";
 				active-low;
-				default-state = "on";
 			};
 		};
 	};
@@ -340,11 +313,13 @@
 		 * LED stays on for as long as the interface is up.
 		 */
 		leds {
-			wifi_led {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
 				reg = <8>;
 				label = "LED_WLAN_2G";
 				active-low;
-				default-state = "on";
 			};
 		};
 	};
@@ -352,8 +327,12 @@
 
 &pon {
 	status = "okay";
-	nvmem-cells = <&epon_mac 0>, <&base_mac 0>, <&pon_sn>;
-	nvmem-cell-names = "mac-address", "base-mac", "pon-serial";
+	nvmem-cells = <&epon_mac 0>, <&base_mac 0>, <&pon_sn>,
+		      <&pon_vendor_id>, <&oam_model>, <&equipment_id>,
+		      <&hardware_version>, <&software_version>, <&omcc_version>;
+	nvmem-cell-names = "mac-address", "base-mac", "pon-serial",
+			   "pon-vendor-id", "oam-model", "equipment-id",
+			   "hardware-version", "software-version", "omcc-version";
 	realtek,optical-front-end = <&bosa0>;
 	/*
 	 * The PON laser enable is switch GPIO 139, i.e. bank 4 pin 11.  The stock
@@ -410,14 +389,17 @@
 			partition@280000 {
 				label = "env";
 				reg = <0x280000 0x40000>;
+				read-only;
 			};
 			partition@2c0000 {
 				label = "env2";
 				reg = <0x2c0000 0x40000>;
+				read-only;
 			};
 			partition@300000 {
 				label = "static_conf";
 				reg = <0x300000 0x40000>;
+				read-only;
 			};
 
 			ubi_partition: partition@340000 {
@@ -471,6 +453,30 @@
 
 							device_sn: device-serial@1030 {
 								reg = <0x1030 0x20>;
+							};
+
+							pon_vendor_id: pon-vendor-id@1050 {
+								reg = <0x1050 0x10>;
+							};
+
+							oam_model: oam-model@1060 {
+								reg = <0x1060 0x10>;
+							};
+
+							equipment_id: equipment-id@1070 {
+								reg = <0x1070 0x20>;
+							};
+
+							hardware_version: hardware-version@1090 {
+								reg = <0x1090 0x20>;
+							};
+
+							software_version: software-version@10b0 {
+								reg = <0x10b0 0x20>;
+							};
+
+							omcc_version: omcc-version@10d0 {
+								reg = <0x10d0 0x10>;
 							};
 
 							wifi_cal_radio0: wifi-calibration@2000 {

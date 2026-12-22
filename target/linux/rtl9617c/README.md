@@ -1,6 +1,6 @@
-# Realtek RTL9617C (Taurus) Target
+# Realtek Taurus (RTL9617C / RTL9615C / RTL9607DM) Target
 
-Native Linux 6.18 OpenWrt / ImmortalWrt target support for the Realtek RTL9617C (Taurus) quad-core ARM64 Cortex-A53 10G PON SoC family.
+Native Linux 6.18 OpenWrt / ImmortalWrt target support for the Realtek Taurus (RTL9617C / RTL9615C / RTL9607DM) dual/quad-core ARM64 Cortex-A55 GPON / EPON / 10G PON SoC family.
 
 ## Supported Devices
 
@@ -15,13 +15,13 @@ Native Linux 6.18 OpenWrt / ImmortalWrt target support for the Realtek RTL9617C 
 | `tianyi_tyfza1_2p5g_asic` | Tianyi TYFZA1 2.5G ASIC | 1× 2.5G + 3× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | PEF31001 FXS + UMM1001M FTTR ASIC |
 | `tianyi_tyfza1_4ge` | Tianyi TYFZA1 4GE | 4× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | PEF31001 FXS + Pango 2.5G FTTR FPGA |
 | `tianyi_tyfza1_4ge_asic` | Tianyi TYFZA1 4GE ASIC | 4× GE, 10G PON | RTL8852CE + RTL8192XBE (WFO) | PEF31001 FXS + UMM1001M FTTR ASIC |
-| `tianyi_tyfca1_2p5g` | Tianyi TYFCA1 2.5G (RTL9607DM) | 1× 2.5G + 3× GE, GPON/EPON | RTL8852CE + RTL8192XBE (WFO) | — |
+| `tianyi_tyfca1_2p5g` | Tianyi TYFCA1 2.5G (RTL9607DM) | 1× 2.5G + 1× GE, GPON/EPON | RTL8852CE + RTL8192XBE (WFO) | — |
 
 ## Architecture Overview
 
 - **Clean-room SoC / Network / PON Drivers (`files-6.18/`)**:
   - `rtl9617c-ni` / `fe` / `te` (`phylink`, `page_pool`, hardware flowtable offload, 8-VoQ ETS + HW TBF + WRED + POL1/POL2).
-  - `rtl9617c-pon` + `rtl9617c-bosa` (native 10G EPON / XG-PON MAC, PUC/PDC, OAM/OMCI transport, I2C BOSA DDMI & NVMEM calibration).
+  - `rtl9617c-pon` + `rtl9617c-bosa` (native GPON / EPON / 10G EPON / XG-PON MAC, PUC/PDC, OAM/OMCI transport, I2C BOSA DDMI & NVMEM calibration).
   - Shared `0xf4320000` global control registers serialized via `realtek,taurus-soc` `syscon` + IRQ-safe `regmap_update_bits()`.
   - On-die thermal monitoring (`cpu-thermal` with `120 °C` critical protection; passive CPU frequency throttling intentionally omitted because the SoC core rail is fixed at 0.92 V), and `no-map;` isolation on `tz@ffc0000` TrustZone memory.
 - **Thin Patch Queue (`patches-6.18/`)**: Minimal integration hooks (DT/Kconfig wiring, flowtable L2TP/PPTP offload, crypto/SPI-NAND glue) keeping kernel rebases lightweight.
@@ -42,7 +42,7 @@ In addition to standard OpenWrt / ImmortalWrt build dependencies:
 ./scripts/feeds install -a
 
 make menuconfig
-# Target System: Realtek RTL9617C (Taurus)
+# Target System: Realtek Taurus (RTL9617C/9615C/9607DM)
 # Target Profile: select your exact board variant
 # Select desired LuCI apps (luci-app-rtl9617c-pon, -pe, -qos-v2, -iptv-v2, -fxs, luci-app-fttr, etc.)
 # Optional toys (unselected by default): LuCI -> Applications -> luci-app-rtl9617c-status-temp, etc.

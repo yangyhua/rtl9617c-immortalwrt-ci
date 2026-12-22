@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Default RTL9617C CPU policy to a fixed (userspace) OPP on first boot so aged
-# or lower-bin silicon stays stable without jumping to 1200 MHz.  The TYFCA1 is
-# the only board that deletes the 1100/1150/1200 MHz OPPs, so it gets a lower
-# fixed point than the rest of the target.
+# Default Realtek Taurus (RTL9617C/9615C/9607DM) CPU policy to a fixed
+# (userspace) OPP on first boot so aged or lower-bin silicon stays stable
+# without jumping to 1200 MHz.  The TYFCA1 (RTL9607DM) drops the higher OPPs
+# and gets a lower fixed default (700 MHz) than the rest of the target.
 
 board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
 case "$board" in

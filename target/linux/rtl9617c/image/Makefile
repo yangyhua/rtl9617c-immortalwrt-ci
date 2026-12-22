@@ -118,7 +118,7 @@ define Device/tianyi_tyfca1_2p5g
   DEVICE_VENDOR := Tianyi
   DEVICE_MODEL := TYFCA1
   DEVICE_VARIANT := 2.5G
-  SUPPORTED_DEVICES += tianyi,tyfca1-2p5g
+  SUPPORTED_DEVICES := tianyi,tyfca1-2p5g
   DEVICE_DTS := rtl9617c-tianyi-tyfca1-2p5g
   DEVICE_PACKAGES := $(RTL9617C_COMMON_PACKAGES) $(RTL9617C_WIFI_PACKAGES)
 endef

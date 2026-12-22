@@ -15,11 +15,11 @@
  *      L3 VIF to its physical NI port mask:
  *        - Bridge egress with igmp_snooping=1: exact switchdev PORT_MDB NI
  *          member mask (falling back to CPU whenever host_member or any
- *          non-NI port such as onboard Wi-Fi joins the group).
+ *          software destination, including native Wi-Fi, joins the group).
  *        - Bridge egress with igmp_snooping=0: all active forwarding NI lower
  *          ports (falling back to CPU if any active forwarding lower port is
- *          non-NI, or if the bridge host joined the group).
- *        - Standalone NI / VLAN egress: single NI port.
+ *          unsupported, or if the bridge host joined the group).
+ *        - Standalone NI / VLAN egress: single replication-capable port.
  *   4. An L3FE Hash entry (RTL_FE_RULE_IPV4 / RTL_FE_RULE_IPV6, MC=1,
  *      DEEPQ=0, MAC_DA_IDX_VLD=0, L3_IF_VLD=1, SMAC_TRANS=0, IP_TTL_DEC=1)
  *      points at a per-flow MCE/ARB MC FIB group.  Membership changes on an
@@ -529,22 +529,17 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 		real = rtl_fe_mcast_l3_unwrap_vlans(lower, lv, &lcnt);
 		p = real ? rtl_fe_port_find(fe, real) : NULL;
 
-		if (snooping) {
-			if (!p)
-				continue;
-			if (!rtl_fe_mcast_l3_port_test(mdb_ports, p->source))
-				continue;
-		} else {
-			/* Without IGMP snooping the bridge floods every active
-			 * port; abort offload if any active port is non-NI
-			 * (e.g. Wi-Fi) so it still receives frames via CPU.
-			 */
-			if (!p)
-				return false;
-		}
+		/* With snooping, non-hw MDB members already block joined
+		 * software ports.  Ignore unrelated lowers only in this mode.
+		 * Flooding requires every forwarding lower to support
+		 * replication.
+		 */
+		if (snooping && (!p || p->source >= RTL_FE_MCAST_PORTS ||
+				 !rtl_fe_mcast_l3_port_test(mdb_ports, p->source)))
+			continue;
 
-		if (!rtl_fe_mcast_l3_port_ready(p) || p == in_port ||
-		    p->source >= RTL_FE_MCAST_PORTS)
+		if (!rtl_fe_mcast_can_replicate(p) || p == in_port ||
+		    !rtl_fe_mcast_l3_port_ready(p))
 			return false;
 		if (fe->itu_netdev && p->netdev == fe->itu_netdev)
 			return false;
@@ -621,8 +616,8 @@ static bool rtl_fe_mcast_l3_resolve_egress(struct rtl_fe_mcast_l3 *l3,
 		real = rtl_fe_mcast_l3_unwrap_vlans(out_dev, eg->vlan,
 						    &eg->vlan_cnt);
 		p = real ? rtl_fe_port_find(fe, real) : NULL;
-		if (!rtl_fe_mcast_l3_port_ready(p) || p == in_port ||
-		    p->source >= RTL_FE_MCAST_PORTS)
+		if (!rtl_fe_mcast_can_replicate(p) || p == in_port ||
+		    !rtl_fe_mcast_l3_port_ready(p))
 			return false;
 		if (fe->itu_netdev && p->netdev == fe->itu_netdev)
 			return false;

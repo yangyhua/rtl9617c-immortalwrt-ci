@@ -21,9 +21,10 @@ for irq in $rx_irqs; do
 	rx_irq_count=$((rx_irq_count + 1))
 done
 
-# Single-IRQ fallback: dedicate the highest CPU core (CPU3 on quad-core
-# RTL9617C) to the shared RX NAPI hard IRQ, and steer RPS across the remaining
-# cores so softirqs never collide with the hard IRQ.
+# Single-IRQ fallback: dedicate the highest online CPU core (CPU3 on quad-core
+# RTL9617C/9607DM, CPU1 on dual-core RTL9615C) to the shared RX NAPI hard IRQ,
+# and steer RPS across the remaining cores so softirqs never collide with the
+# hard IRQ.
 irq_cpu=$((ncpus - 1))
 irq_mask=$((1 << irq_cpu))
 irq_hex=$(printf '%x' "$irq_mask")
@@ -38,7 +39,7 @@ esac
 # L3FE hardware RSS only distributes packets that traverse L3FE (when hardware
 # flow offload is enabled and rx_rss=1). When hardware offload is disabled,
 # LAN ports bypass L2FE directly to CPU0 (rx0), so software RPS must steer
-# softirqs off CPU0 even though 4 RX IRQs exist.
+# softirqs off CPU0 even when multiple RX IRQs exist.
 hw_rss_active=0
 if [ "$rx_irq_count" -ge 2 ]; then
 	rss_param="$(cat /sys/module/rtl9617c_ni/parameters/rx_rss 2>/dev/null || echo Y)"
@@ -85,7 +86,7 @@ if [ "$hw_rss_active" -eq 1 ]; then
 			;;
 	esac
 elif [ "$rx_irq_count" -ge 2 ]; then
-	# 4-queue driver without active L3FE hardware RSS: traffic enters rx0
+	# Multi-queue driver without active L3FE hardware RSS: traffic enters rx0
 	# on CPU0, so steer software RPS across the remaining CPUs (CPU1..N-1).
 	case "$1" in
 		0)
@@ -169,8 +170,9 @@ for devpath in /sys/class/net/lan* /sys/class/net/pon*; do
 	done
 done
 
-# Configure rtw89 Wi-Fi netdevs: steer GRO-coalesced ingress onto CPU1/CPU3
-# (0xa) with RFS enabled so local socket work stays off CPU0 (PE/NI IRQ core).
+# Configure rtw89 Wi-Fi netdevs: steer GRO-coalesced ingress onto odd cores
+# (0xa & all_mask: CPU1/CPU3 on quad-core, CPU1 on dual-core) with RFS enabled
+# so local socket work stays off CPU0 (PE/NI IRQ core).
 case "$1" in
 	0)
 		wifi_rps_hex="0"

@@ -1,0 +1,7 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# Restore gfw-only WARP split routing on top of usque v4.x (see /etc/usque-custom/)
+[ -x /etc/usque-custom/split-daemon.sh ] && /etc/usque-custom/split-daemon.sh >/dev/null 2>&1 &
+
+exit 0
