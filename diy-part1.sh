@@ -25,7 +25,8 @@ echo "=========================================="
 # 修复 crysister/rtl9617c-immortalwrt 上游 image/Makefile 中的包名拼写错误：
 # net/conntrack-tools 只产出 conntrack / conntrackd，没有名为 conntrack-tools 的包，
 # 在 PER_DEVICE_ROOTFS=y 下会导致最后 apk 组装 rootfs 报 "conntrack-tools (no such package)"。
-IMG_MK="target/linux/rtl9617c/image/Makefile"
+IMG_MK="target/linux/taurus/image/Makefile"
+[ -f "$IMG_MK" ] || IMG_MK="target/linux/rtl9617c/image/Makefile"
 if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
   sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
   echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
@@ -233,11 +234,15 @@ else
 fi
 
 FTTR_CORE_FEED="${GITHUB_WORKSPACE:-$PWD}/fttr_core-feed"
-# 上游 rtl9617c-packages 已把 openwrt-fttr 子模块分支从 feat/tianyi-tyfza1
-# 切到 main（TYFZA1 优化已合入 main 并带安全加固），这里跟随保持一致。
-if ! clone https://github.com/LazuliKao/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
-  echo "::error::openwrt-fttr (main) 拉取失败"
-  exit 1
+# 优先使用 crysister/openwrt-fttr（已补充 TARGET_taurus || TARGET_rtl9617c 双目标支持）
+if ! clone https://github.com/crysister/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
+  echo "::warning::crysister/openwrt-fttr 拉取失败，回退上游 LazuliKao/openwrt-fttr 并自动补齐 TARGET_taurus 兼容"
+  if ! clone https://github.com/LazuliKao/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
+    echo "::error::openwrt-fttr (main) 拉取失败"
+    exit 1
+  fi
+  sed -i 's/\bTARGET_rtl9617c\b/TARGET_taurus || TARGET_rtl9617c/g' "$FTTR_CORE_FEED/fttr/Makefile"
+  sed -i 's/@TARGET_rtl9617c/@(TARGET_taurus||TARGET_rtl9617c)/g' "$FTTR_CORE_FEED/tyfza1-cane-fpga/Makefile"
 fi
 if [ -f "$FTTR_CORE_FEED/fttr/Makefile" ] && [ -f "$FTTR_CORE_FEED/tyfza1-cane-fpga/Makefile" ]; then
   if ! grep -q 'src-link fttr_core ' feeds.conf.default; then

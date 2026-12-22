@@ -110,7 +110,7 @@
 			trips {
 				/*
 				 * Fixed 0.92 V CPU rail: passive cpufreq throttling is
-				 * intentionally omitted (see target/linux/rtl9617c/README.md).
+				 * intentionally omitted (see target/linux/taurus/README.md).
 				 * Mark 105 C as a non-throttling "hot" warning trip.
 				 */
 				cpu_hot: cpu-hot {

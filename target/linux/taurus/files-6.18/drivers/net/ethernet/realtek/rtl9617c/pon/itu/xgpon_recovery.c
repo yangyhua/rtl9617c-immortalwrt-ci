@@ -400,17 +400,18 @@ void rtl_pon_xgpon_recovery(struct work_struct *work)
 				       GENMASK(28, 24) | GENMASK(11, 8) | BIT(31),
 				       (index << 24) | BIT(31));
 			if (readl_poll_timeout(pon->mac + RTL_XGTC_4004, status,
-					       !(status & BIT(31)), 10, 10000)) {
-				/* Stock aal_xgpon_tcont_flush explicitly clears
-				 * bit 31 on timeout and continues recovery. */
+					       !(status & BIT(31)), 10, 1000)) {
+				/* After phase 0 clears RTL_XGTC_4004[1:0] (matching
+				 * stock aal_xgpon_flush_tcont_puc -> __xgpon_disable),
+				 * inactive T-CONTs do not self-clear bit 31; stock
+				 * aal_xgpon_tcont_flush clears bit 31 and continues. */
 				rtl_pon_update(pon->mac + RTL_XGTC_4004, BIT(31), 0);
 				timed_out++;
 			}
 		}
 		if (timed_out)
-			dev_warn_ratelimited(pon->dev,
-					     "XGTC T-CONT flush timed out on %u/32 entries; cleared flush bit\n",
-					     timed_out);
+			pon_dbg("xgpon recovery: T-CONT flush cleared bit 31 after timeout on %u/32 entries\n",
+				timed_out);
 		rtl_pon_ctrl_update(pon, BIT(8), 0);
 		msleep(5);
 		rtl_pon_ctrl_update(pon, BIT(8), BIT(8));

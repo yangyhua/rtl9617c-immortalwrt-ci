@@ -42,7 +42,7 @@ In addition to standard OpenWrt / ImmortalWrt build dependencies:
 ./scripts/feeds install -a
 
 make menuconfig
-# Target System: Realtek Taurus (RTL9617C/9615C/9607DM)
+# Target System: Realtek Taurus
 # Target Profile: select your exact board variant
 # Select desired LuCI apps (luci-app-rtl9617c-pon, -pe, -qos-v2, -iptv-v2, -fxs, luci-app-fttr, etc.)
 # Optional toys (unselected by default): LuCI -> Applications -> luci-app-rtl9617c-status-temp, etc.
@@ -52,7 +52,7 @@ make -j$(nproc)
 
 ## Flashing & Recovery
 
-Each device builds two FIT images under `bin/targets/rtl9617c/generic/`:
+Each device builds two FIT images under `bin/targets/taurus/generic/`:
 
 - `*-initramfs-recovery.itb`: RAM-bootable recovery image (load via U-Boot TFTP `bootm`).
 - `*-squashfs-sysupgrade.itb`: Production FIT sysupgrade image with `fitblk` metadata verification (`sysupgrade -T <image.itb>` before flashing).

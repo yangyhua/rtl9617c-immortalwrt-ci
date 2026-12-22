@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 ARCH:=aarch64
-BOARD:=rtl9617c
-BOARDNAME:=Realtek Taurus (RTL9617C/9615C/9607DM)
+BOARD:=taurus
+BOARDNAME:=Realtek Taurus
 SUBTARGETS:=generic
 FEATURES:=audio fpu nand ramdisk squashfs
 CPU_TYPE:=cortex-a53
