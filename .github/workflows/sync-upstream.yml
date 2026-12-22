@@ -10,8 +10,7 @@ name: Sync Upstream
 #   - feeds.conf.default   → 取上游基线（去掉 main 追加的 maofan/usque 行与说明注释）
 # 其余文件冲突 → 放弃合并并报错，等待手动处理。
 # 合并推送 dev 成功后会自动 dispatch 触发 Build Dev Firmware（极简版构建）。
-# 注：每日 04:00 的自动路径（main 分支 Sync Upstream）不立即触发 dev 构建，
-#     而是等 main 的 Build Firmware Release 成功结束后由 main 分支的 Dev Build After Main 触发。
+# 注：每日 04:00 的自动路径（main 分支 Sync Upstream）在推送 main 与 dev 后同样会直接 dispatch dev 构建。
 on:
   workflow_dispatch:       # 手动触发
 
