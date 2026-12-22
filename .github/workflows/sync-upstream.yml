@@ -81,6 +81,8 @@ jobs:
           git show origin/main:feeds.conf.default \
             | grep -vE '^src-git (maofan|usque) |^#.*(猫点饭|MaoFan|usque)' > feeds.conf.default
           git add feeds.conf.default
+          # dev 极简版不含 usque/smartdns：不携带 main 的 usque 分流 overlay（files/etc）
+          git rm -rq --ignore-unmatch files/etc 2>/dev/null || true
           if [ "$MERGE_RC" -ne 0 ]; then
             git add -A
             git commit --no-edit
