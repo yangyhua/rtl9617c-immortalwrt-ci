@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BOARD: rtl9617c
+  BOARD: taurus
   SUBTARGET: generic
 
 jobs:

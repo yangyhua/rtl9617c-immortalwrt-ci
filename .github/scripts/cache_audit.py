@@ -681,9 +681,9 @@ class WorkflowAudit:
 # Behaviour simulations
 # ---------------------------------------------------------------------------
 
-PKG_CFG_BASE = '''CONFIG_TARGET_rtl9617c=y
+PKG_CFG_BASE = '''CONFIG_TARGET_taurus=y
 CONFIG_TARGET_MULTI_PROFILE=y
-CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h10_2p5g=y
+CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_youhua_pt1500_h10_2p5g=y
 CONFIG_ARCH="aarch64"
 CONFIG_ARCH_64BIT=y
 CONFIG_CPU_TYPE="cortex-a53"
@@ -875,7 +875,7 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
         ('CONFIG_IPV6=y', '# CONFIG_IPV6 is not set'),
         ('CONFIG_HAS_ATOMIC64=y', '# CONFIG_HAS_ATOMIC64 is not set'),
         ('CONFIG_LIBC="musl"', 'CONFIG_LIBC="glibc"'),
-        ('CONFIG_TARGET_rtl9617c=y', '# CONFIG_TARGET_rtl9617c is not set'),
+        ('CONFIG_TARGET_taurus=y', '# CONFIG_TARGET_taurus is not set'),
     ]
     for old, new in mutations:
         write_file(cfg, PKG_CFG_BASE.replace(old, new))
@@ -889,8 +889,8 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0, 'unrelated CONFIG_PACKAGE_* change keeps key')
     # Device/profile/rootfs selection only affects images, not these two packages
     write_file(cfg, PKG_CFG_BASE.replace('CONFIG_TARGET_MULTI_PROFILE=y', '# CONFIG_TARGET_MULTI_PROFILE is not set')
-               .replace('CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_youhua_pt1500_h10_2p5g=y',
-                        'CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_other=y')
+               .replace('CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_youhua_pt1500_h10_2p5g=y',
+                        'CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_other=y')
                + 'CONFIG_TARGET_ROOTFS_INITRAMFS=y\n')
     a.check(run_pkg_key(script, root)['pkg_fp'] == k0,
             'device/profile/rootfs selection changes do not invalidate package key')
@@ -948,7 +948,7 @@ def sim_package_key(a: Auditor, code: str, parent: str) -> None:
 
 
 FP_WORKFLOW = '''env:
-  BOARD: rtl9617c
+  BOARD: taurus
   SUBTARGET: generic
 jobs:
   build:
@@ -974,8 +974,8 @@ FP_FILES = {
     'rules.mk': 'X=y\n',
     '.github/workflows/release.yml': FP_WORKFLOW,
     'target/linux/Makefile': '# target\n',
-    'target/linux/rtl9617c/Makefile': 'BOARD:=rtl9617c\n',
-    'target/linux/rtl9617c/generic/target.mk': 'CPU_TYPE:=cortex-a53\n',
+    'target/linux/taurus/Makefile': 'BOARD:=taurus\n',
+    'target/linux/taurus/generic/target.mk': 'CPU_TYPE:=cortex-a53\n',
     'config/Config-build.in': '# build\n',
     'config/Config-devel.in': '# devel\n',
     'config/Config-kernel.in': '# kernel\n',
@@ -1093,15 +1093,15 @@ def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
             'toolchain-relevant CONFIG change changes static cfg suffix only')
     write_file(wf_path, orig_wf)
 
-    tm_path = os.path.join(root, 'target/linux/rtl9617c/generic/target.mk')
-    orig_tm = FP_FILES['target/linux/rtl9617c/generic/target.mk']
+    tm_path = os.path.join(root, 'target/linux/taurus/generic/target.mk')
+    orig_tm = FP_FILES['target/linux/taurus/generic/target.mk']
     write_file(tm_path, orig_tm + 'CPU_TYPE:=cortex-a55\n')
     r = run()
     a.check(r['static_cfg_fp'] != fp, 'target.mk change changes static cfg fingerprint')
     write_file(tm_path, orig_tm)
 
-    mk_path = os.path.join(root, 'target/linux/rtl9617c/Makefile')
-    orig_mk = FP_FILES['target/linux/rtl9617c/Makefile']
+    mk_path = os.path.join(root, 'target/linux/taurus/Makefile')
+    orig_mk = FP_FILES['target/linux/taurus/Makefile']
     write_file(mk_path, orig_mk + '# bump\n')
     r = run()
     a.check(r['static_cfg_fp'] != fp, 'target Makefile change changes static cfg fingerprint')
@@ -1120,7 +1120,7 @@ def sim_fingerprints(a: Auditor, code: str, parent: str) -> None:
         a.check(s2.get('static_cfg_fp') == fp and s2.get('static_suffix') == '',
                 'baseline-matching static cfg yields empty suffix (v4 key compatible)', str(s2))
 
-    write_file(wf_path, orig_wf.replace('  BOARD: rtl9617c', '  BOARD: rtl9999'))
+    write_file(wf_path, orig_wf.replace('  BOARD: taurus', '  BOARD: rtl9999'))
     r = run()
     a.check(r['static_cfg_fp'] != fp and r['static_suffix'] != st['static_suffix'],
             'BOARD change changes static cfg fingerprint')

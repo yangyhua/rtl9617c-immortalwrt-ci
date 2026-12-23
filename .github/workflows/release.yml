@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BOARD: rtl9617c
+  BOARD: taurus
   SUBTARGET: generic
 
 jobs:
@@ -159,7 +159,7 @@ jobs:
           STATIC_CFG_BASELINE = '7649f2329e63'
           sc = hashlib.sha256()
           wf_cfg = []
-          board, subtarget = 'rtl9617c', 'generic'
+          board, subtarget = 'taurus', 'generic'
           try:
               with open('.github/workflows/release.yml', encoding='utf-8', errors='replace') as wf:
                   wf_text = wf.read()
