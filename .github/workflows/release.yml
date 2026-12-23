@@ -410,9 +410,45 @@ jobs:
       # $(HOST_STAMP_PREPARED)/$(STAMP_PREPARED) 挂了 $(DL_DIR)/$(FILE) 前置依赖，若下载晚于
       # 戳刷新，所有带源码包的 .prepared 都会被判过期（rm -rf build_dir 全量重编），工具链
       # 缓存命中也形同虚设。下载完成后刷新，戳严格新于 dl 文件与归一化源码（2000~2002）。
+      # 海外 runner 上国内镜像（USTC/NJU/腾讯/阿里等）会从数 MB/s 掉到几十 KB/s，导致整步下载卡住：
+      # 先按域名把海外直连快源调到各项目镜像表最前（国内镜像留作回退，download.pl 按列表顺序依次尝试），
+      # 再用 CURL_OPTIONS 给 curl 加低速中止/传输超时（download.pl 会把 CURL_OPTIONS 透传给 curl），
+      # 外层 timeout 保证整步不会无限挂起。
       - name: Download sources
+        env:
+          CURL_OPTIONS: --speed-limit 1024 --speed-time 30 --max-time 900
         run: |
-          make download -j$(nproc) || make download -j1 V=s
+          python3 - <<'PY'
+          import json
+
+          path = "scripts/projectsmirrors.json"
+          # 国内镜像排到最后回退；其余海外源保持原有相对顺序（ftp.gnu.org 官方源优先于 ftpmirror 跳转）。
+          domestic = (
+              "mirrors.tencent.com",
+              "mirrors.aliyun.com",
+              "mirrors.tuna.tsinghua.edu.cn",
+              "mirrors.ustc.edu.cn",
+              "mirror.nju.edu.cn",
+          )
+
+          def rank(url):
+              if any(host in url for host in domestic):
+                  return 2
+              if "ftp.gnu.org" in url:
+                  return 0
+              return 1
+
+          with open(path, encoding="utf-8") as f:
+              mirrors = json.load(f)
+          for key, urls in mirrors.items():
+              mirrors[key] = sorted(urls, key=rank)
+              print(f"{key}: " + " -> ".join(mirrors[key]))
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(mirrors, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+          timeout --signal=TERM --kill-after=30 1800 make download -j$(nproc) \
+            || timeout --signal=TERM --kill-after=30 3600 make download -j1 V=s
 
       # 还原缓存里的构建戳保持 main 构建时的相对顺序；再按依赖顺序把它们逐层刷新为当前时间
       # （prepared → configured → built → installed → meta，每层 sleep 1 保证严格递增），确保
