@@ -28,6 +28,11 @@ concurrency:
 env:
   BOARD: taurus
   SUBTARGET: generic
+  # 必须与最终 .config 的 CONFIG_TARGET_ARCH_PACKAGES 一致；
+  # RTL9617C 物理 CPU 是 Cortex-A55（DTS: arm,cortex-a55），但 taurus 目标
+  # CPU_TYPE:=cortex-a53，包架构为 aarch64_cortex-a53（A55 向下兼容 A53 二进制），
+  # PassWall2 官方亦无 aarch64_cortex-a55 包，因此必须选 aarch64_cortex-a53。
+  PW2_ARCH: aarch64_cortex-a53
 
 jobs:
   build:
@@ -160,7 +165,8 @@ jobs:
       # 固件为 CONFIG_USE_APK=y（APK 包管理器）；官方 Release 同时发布 ipk 与 apk，
       # 此处以官方 IPK 为输入提取二进制与 control 元数据，生成 package/ 包目录，再由
       # OpenWrt 构建系统按 CONFIG_USE_APK=y 重新打包成 APK（二进制与官方 APK 同源一致，
-      # 避免直接解析 APK 的 ADB 二进制格式）。按 tag 缓存展开产物，相同 tag 零下载零重编。
+      # 避免直接解析 APK 的 ADB 二进制格式）。按目标架构 + tag 缓存展开产物，
+      # 相同架构与 tag 零下载零重编，避免把不匹配的预编译架构静默带入固件。
       - name: Resolve PassWall2 latest tag
         id: pw2tag
         run: |
@@ -173,11 +179,25 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: package/passwall2-prebuilt
-          key: pw2-prebuilt-aarch64_generic-${{ steps.pw2tag.outputs.pw2_tag }}
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
 
       - name: Expand PassWall2 prebuilt packages
         if: steps.pw2cache.outputs.cache-hit != 'true'
+        env:
+          PW2_ARCH: ${{ env.PW2_ARCH }}
         run: python3 .github/scripts/passwall2_prebuilt.py
+
+      - name: Verify PassWall2 prebuilt packages
+        run: |
+          test "$(cat package/passwall2-prebuilt/.arch)" = "$PW2_ARCH" || {
+            echo "::error::PassWall2 缓存架构与目标架构不一致"; exit 1;
+          }
+          for pkg in luci-app-passwall2 luci-i18n-passwall2-zh-cn xray-core sing-box; do
+            test -f "package/passwall2-prebuilt/$pkg/Makefile" || {
+              echo "::error::PassWall2 预编译包缺失：$pkg"; exit 1;
+            }
+          done
+          echo "PassWall2 预编译包就绪：$PW2_ARCH / $(cat package/passwall2-prebuilt/.tag)"
 
       - name: Save PassWall2 prebuilt packages
         if: >-
@@ -186,7 +206,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: package/passwall2-prebuilt
-          key: pw2-prebuilt-aarch64_generic-${{ steps.pw2tag.outputs.pw2_tag }}
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
 
       # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
       # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
@@ -670,6 +690,16 @@ jobs:
           EOF
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
+          # 防静默丢失：预编译包架构错误、依赖不满足或包定义未扫描到时，
+          # defconfig 会移除 CONFIG_PACKAGE_*，必须立即失败而不是继续构建缺包固件。
+          grep -Fqx "CONFIG_TARGET_ARCH_PACKAGES=\"$PW2_ARCH\"" .config || {
+            echo "::error::目标架构不是预期的 $PW2_ARCH，PassWall2 预编译包可能不匹配"; exit 1;
+          }
+          for pkg in luci-app-passwall2 luci-i18n-passwall2-zh-cn xray-core sing-box shadowsocks-rust-sslocal v2ray-geoip v2ray-geosite; do
+            grep -Fqx "CONFIG_PACKAGE_${pkg}=y" .config || {
+              echo "::error::$pkg 未进入最终 .config，停止构建以避免发布缺失 PassWall2 的固件"; exit 1;
+            }
+          done
 
       # ===== v4 包级缓存：libcronet + sing-box 整包产物（key 为内容指纹）=====
       # 覆盖两包完整 build_dir 目录（含构建戳、.pkgdir、libcronet.so、sing-box 二进制）。
