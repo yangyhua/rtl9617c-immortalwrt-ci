@@ -15,7 +15,7 @@
 
 | 版本 | 分支 | 支持设备 | 默认主题 | 内置网络增强 | 发布形式 |
 |---|---|---|---|---|---|
-| **标准版** | `main` | 全部 8 个设备 | 猫点饭（保留 Argon 可切换） | smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard | `Release <日期>` |
+| **标准版** | `main` | 全部 8 个设备 | 猫点饭 | smartdns / AdGuard Home / PassWall / Usque / EasyTier | `Release <日期>` |
 | **极简版** | `dev` | 全部 8 个设备 | Argon | 无（仅 tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
 
 ## 支持设备
@@ -46,19 +46,19 @@
 |---|---|---|
 | **smartdns** (`luci-app-smartdns`) | 多上游 DNS 并发解析、测速优选 | 官方 packages + luci feed |
 | **AdGuard Home** (`luci-app-adguardhome`) | 全网去广告 + DNS 管理 | 官方 packages + luci feed |
-| **mosDNS** (`luci-app-mosdns`) | 可编程 DNS 分流/去广告引擎，含 geo2txt、v2ray-geoip/geosite | [sbwml/luci-app-mosdns](https://github.com/sbwml/luci-app-mosdns) v5 + [sbwml/v2ray-geodata](https://github.com/sbwml/v2ray-geodata) |
 | **PassWall** (`luci-app-passwall`) | 代理工具箱（sing-box、xray、hysteria 等核心全在官方 feed） | 官方 luci + packages feed |
 | **Usque** (`luci-app-usque`) | 通过 MASQUE 协议连接 Cloudflare WARP，换出口 IP | [kenzok8/openwrt-usque](https://github.com/kenzok8/openwrt-usque) feed |
-| **WireGuard** (`kmod-wireguard` + `wireguard-tools` + `luci-proto-wireguard`) | 内核态 WireGuard VPN | 官方 feed |
-| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的 Argon/其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
-| **Argon 主题** (`luci-theme-argon`) | 备选 LuCI 主题（标准版保留可切换；极简版默认且唯一主题） | 官方 luci feed |
+| **EasyTier** (`easytier` + `luci-app-easytier`) | 去中心化异地组网 VPN（含核心 `easytier-core`/`easytier-cli`/`easytier-web` 与 LuCI「VPN → EasyTier」管理页） | [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) 锁定 commit |
+| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认且唯一 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
 | **tcpdump** | 命令行抓包（PON/网络调试用） | 官方 packages feed |
 | **硬件流控 v2 + 硬件行为审计** (`luci-app-rtl9617c-qos-v2` + `kmod-rtl9617c-dpi`) | 首包七层 DPI（TLS SNI/QUIC/HTTP/OpenAppFilter/BT）、8-VoQ 队列权重热调、POL2 应用/域名硬件限速、64 槽位芯片级硬件审计 | 上游 rtl9617c feed |
 | **PE 协处理器看板（NPU）** (`luci-app-rtl9617c-pe`) | 双核 800MHz Taroko PE0/PE1 实时监控、三态角色切换、在线核/密码引擎自检（依赖 `kmod-rtl9617c-pe` + `rtl9617c-pe-offload`） | 上游 rtl9617c feed |
 | **终端流量统计** (`luci-app-rtl9617c-client-stats`) | LuCI 状态总览 DHCP 租约追加 IPv6/上传速率/下载速率/总流量列（读取硬件 `hostpol` 计数器，硬件卸载下仍准确） | 上游 rtl9617c_toys feed |
 | **定时重启** (`luci-app-autoreboot`) | LuCI「系统 → 定时重启」计划任务（基于 BusyBox crond） | 官方 luci feed |
 
-> **mosDNS 接入方式**：按 sbwml README 官方推荐，`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 直接克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突。Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。
+> **mosDNS 接入方式（保留 feeds，暂不打包）**：`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 仍按 sbwml README 官方方式克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突，Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。标准版 `.config` 已取消 `CONFIG_PACKAGE_mosdns` / `CONFIG_PACKAGE_luci-app-mosdns`，需要时重新打开即可，无需改 feed 与源码接入。
+>
+> **EasyTier 接入方式**：与 mosDNS 同属根级/混合布局仓库，CI 将 [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) 锁定 commit 克隆到 `package/easytier`，同时提供 `easytier`（核心二进制，按 `ARCH=aarch64` 下载官方 v2.7.0 预编译包）与 `luci-app-easytier`（LuCI 界面 + 中文翻译随 `CONFIG_LUCI_LANG_zh_Hans` 自动选中），依赖 `kmod-tun`。
 
 ## 固件下载
 

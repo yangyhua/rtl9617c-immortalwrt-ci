@@ -110,6 +110,11 @@ jobs:
           git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
           # 默认配置调整（与 wrt_release update_mosdns_deconfig 一致）：缓存 8000→300、端口 5335→5336
           sed -i 's/8000/300/g; s/5335/5336/g' package/mosdns/luci-app-mosdns/root/etc/config/mosdns
+          # EasyTier（核心 easytier + LuCI 界面 luci-app-easytier）：
+          # 官方 EasyTier/luci-app-easytier 为根级/混合布局（含 easytier/、luci-app-easytier/、
+          # version.mk），feed 扫描器无法索引，按 mosdns 同样方式克隆进 package/ 树并锁定 commit
+          git clone --depth 1 https://github.com/EasyTier/luci-app-easytier package/easytier
+          git -C package/easytier checkout 309d79da3c7672ee7ad68e91def2393e0f19cc28
           # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
           # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
           # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
@@ -123,7 +128,7 @@ jobs:
             echo "::error::rust Makefile 未匹配 download-ci-llvm（$RUST_MK），上游结构可能已变更，请人工检查" && exit 1
           fi
           ./scripts/feeds install -a
-          # 默认主题：首次刷机或由 vantage 升级时切到猫点饭；用户已主动选 Argon/其它主题时保留其选择
+          # 默认主题：首次刷机或由 vantage 升级时切到猫点饭；用户已主动选其它主题时保留其选择
           mkdir -p package/base-files/files/etc/uci-defaults
           printf '%s\n' '#!/bin/sh' '[ -f /etc/config/.maofan-default-applied ] && exit 0' 'uci -q set luci.main.mediaurlbase=/luci-static/maofan' 'uci -q commit luci' 'touch /etc/config/.maofan-default-applied' 'exit 0' > package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
           chmod +x package/base-files/files/etc/uci-defaults/99_luci-theme-maofan-default
@@ -546,10 +551,10 @@ jobs:
           CONFIG_TARGET_DEVICE_${BOARD}_${SUBTARGET}_DEVICE_youhua_pt1570_r10_4ge=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_PACKAGE_luci=y
-          # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 maofan/argon）
+          # 简体中文翻译包：开启后所有 LuCI 组件（base+应用+主题，含 maofan/easytier）
           # 的 luci-i18n-*-zh-hans 自动默认选中（luci.mk DEFAULT:=LUCI_LANG_*)
           CONFIG_LUCI_LANG_zh_Hans=y
-          # 猫点饭 MaoFan 主题 + 家庭网络仪表盘（主题/仪表盘/后端采集/NAT 探测/流量统计）
+          # 猫点饭 MaoFan 主题（唯一主题）+ 家庭网络仪表盘（主题/仪表盘/后端采集/NAT 探测/流量统计）
           CONFIG_PACKAGE_luci-theme-maofan=y
           CONFIG_PACKAGE_luci-app-maofan=y
           CONFIG_PACKAGE_maofan-data=y
@@ -558,8 +563,6 @@ jobs:
           # 不带 luci-app-nlbwmon 前端与中文翻译包：流量统计统一走 MaoFan 仪表盘，
           # 后端保留供其统计月度与按协议/端口流量（zh_Hans 默认会选中翻译包，需显式关闭）
           # CONFIG_PACKAGE_luci-i18n-nlbwmon-zh-cn is not set
-          # 保留 Argon，可在 LuCI「系统 → 语言与风格」里随时切换
-          CONFIG_PACKAGE_luci-theme-argon=y
           # RTL9617C PON 管理界面 + tcpdump
           CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
           # RTL9617C 硬件流控 v2 + 首包七层 DPI + 芯片级 POL2 硬件行为审计
@@ -577,11 +580,10 @@ jobs:
           CONFIG_PACKAGE_luci-app-autoreboot=y
           CONFIG_PACKAGE_luci-i18n-autoreboot-zh-cn=y
           CONFIG_PACKAGE_tcpdump=y
-          # DNS 加速三件套（smartdns/adguardhome：本体+界面=上游 feeds；mosdns 全套=sbwml v5 经 package/ 树接入）
+          # DNS 加速（smartdns/adguardhome：本体+界面=上游 feeds；
+          # mosdns 全套 feed/package 源码保留在 Update and install feeds 中，暂不打包）
           CONFIG_PACKAGE_smartdns=y
           CONFIG_PACKAGE_luci-app-smartdns=y
-          CONFIG_PACKAGE_mosdns=y
-          CONFIG_PACKAGE_luci-app-mosdns=y
           CONFIG_PACKAGE_adguardhome=y
           CONFIG_PACKAGE_luci-app-adguardhome=y
           # PassWall（界面=上游 luci，依赖全部来自上游 packages，small feed 已移除）
@@ -589,10 +591,11 @@ jobs:
           # usque（本体+界面均为 usque feed）
           CONFIG_PACKAGE_usque=y
           CONFIG_PACKAGE_luci-app-usque=y
-          # WireGuard（内核 + base/packages 工具 + luci 协议页）
-          CONFIG_PACKAGE_kmod-wireguard=y
-          CONFIG_PACKAGE_wireguard-tools=y
-          CONFIG_PACKAGE_luci-proto-wireguard=y
+          # EasyTier（去中心化异地组网：核心 easytier + LuCI 界面 luci-app-easytier，
+          # 均来自官方 EasyTier/luci-app-easytier 锁定 commit；中文翻译随 LUCI_LANG_zh_Hans 自动选中）
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_easytier=y
+          CONFIG_PACKAGE_luci-app-easytier=y
           # ccache 的 Kconfig 入口是 `config CCACHE ... if DEVEL`，不先开 DEVEL 会被 defconfig 静默丢弃
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
