@@ -40,7 +40,7 @@
 
 ## 内置网络增强（标准版）
 
-以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方 feed 仅补官方缺口且全部锁定 commit**；极简版（dev）不含这些组件：
+以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方 feed 仅补官方缺口且默认锁定 commit（EasyTier 例外，动态跟踪最新 release tag）**；极简版（dev）不含这些组件：
 
 | 包 | 说明 | 来源 |
 |---|---|---|
@@ -48,7 +48,7 @@
 | **AdGuard Home** (`luci-app-adguardhome`) | 全网去广告 + DNS 管理 | 官方 packages + luci feed |
 | **PassWall2** (`luci-app-passwall2`) | 代理工具箱（nftables 透明代理 + sing-box/xray/SSR/ss-rust 等核心，含 LuCI 界面与中文翻译） | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) 锁定 commit + 官方 packages + [openwrt-passwall-packages](https://github.com/Openwrt-Passwall/openwrt-passwall-packages) 的 `shadowsocksr-libev` |
 | **Usque** (`luci-app-usque`) | 通过 MASQUE 协议连接 Cloudflare WARP，换出口 IP | [kenzok8/openwrt-usque](https://github.com/kenzok8/openwrt-usque) feed |
-| **EasyTier** (`easytier` + `luci-app-easytier`) | 去中心化异地组网 VPN（含核心 `easytier-core`/`easytier-cli`/`easytier-web` 与 LuCI「VPN → EasyTier」管理页） | [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) 锁定 commit |
+| **EasyTier** (`easytier` + `luci-app-easytier`) | 去中心化异地组网 VPN（含核心 `easytier-core`/`easytier-cli`/`easytier-web` 与 LuCI「VPN → EasyTier」管理页） | [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) main + [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) 最新 release tag |
 | **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认且唯一 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
 | **tcpdump** | 命令行抓包（PON/网络调试用） | 官方 packages feed |
 | **硬件流控 v2 + 硬件行为审计** (`luci-app-rtl9617c-qos-v2` + `kmod-rtl9617c-dpi`) | 首包七层 DPI（TLS SNI/QUIC/HTTP/OpenAppFilter/BT）、8-VoQ 队列权重热调、POL2 应用/域名硬件限速、64 槽位芯片级硬件审计 | 上游 rtl9617c feed |
@@ -58,7 +58,7 @@
 
 > **mosDNS 接入方式（保留 feeds，暂不打包）**：`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 仍按 sbwml README 官方方式克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突，Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。标准版 `.config` 已取消 `CONFIG_PACKAGE_mosdns` / `CONFIG_PACKAGE_luci-app-mosdns`，需要时重新打开即可，无需改 feed 与源码接入。
 >
-> **EasyTier 接入方式**：与 mosDNS 同属根级/混合布局仓库，CI 将 [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) 锁定 commit 克隆到 `package/easytier`，同时提供 `easytier`（核心二进制，按 `ARCH=aarch64` 下载官方 v2.7.0 预编译包）与 `luci-app-easytier`（LuCI 界面 + 中文翻译随 `CONFIG_LUCI_LANG_zh_Hans` 自动选中），依赖 `kmod-tun`。
+> **EasyTier 接入方式（动态跟踪，不锁定版本）**：CI 每次构建克隆 [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) main 到 `package/easytier`，并查询 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) `releases/latest` 的最新 tag 覆盖 `version.mk`（其 tag 比 LuCI 仓库的 tag 更新，后者最新仅 v2.6.4）；因此 `easytier` 核心按 `ARCH=aarch64` 自动下载最新官方预编译包，`luci-app-easytier` 界面与中文翻译随 `CONFIG_LUCI_LANG_zh_Hans` 自动选中，依赖 `kmod-tun`。API 查询失败时回退到 `version.mk` 默认版本；版本未变时 OpenWrt 构建戳与既有缓存自动复用（easytier 不在包级缓存 override 名单中，也不影响静态/工具链指纹），仅在新版发布时重打包 `easytier` ipk。
 >
 > **PassWall2 接入方式**：CI 删除上游 luci feed 的 `luci-app-passwall`，将 [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) 锁定 commit 克隆到 `package/passwall2`；因官方 packages 不含 `shadowsocksr-libev`（passwall2 默认启用 SSR Libev 客户端），仅从 [openwrt-passwall-packages](https://github.com/Openwrt-Passwall/openwrt-passwall-packages) 取 `shadowsocksr-libev` 子目录。`v2ray-geoip`/`v2ray-geosite` 复用 sbwml `package/v2ray-geodata`，xray-core / sing-box / geoview / lyaml 等来自官方 packages；旧 `/etc/config/passwall` 配置不会自动迁移到 `/etc/config/passwall2`。
 

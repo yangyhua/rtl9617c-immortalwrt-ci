@@ -112,9 +112,17 @@ jobs:
           sed -i 's/8000/300/g; s/5335/5336/g' package/mosdns/luci-app-mosdns/root/etc/config/mosdns
           # EasyTier（核心 easytier + LuCI 界面 luci-app-easytier）：
           # 官方 EasyTier/luci-app-easytier 为根级/混合布局（含 easytier/、luci-app-easytier/、
-          # version.mk），feed 扫描器无法索引，按 mosdns 同样方式克隆进 package/ 树并锁定 commit
+          # version.mk），feed 扫描器无法索引，按 mosdns 同样方式克隆进 package/ 树。
+          # 不锁定 commit：LuCI 界面跟踪官方 main 最新提交，核心版本动态取 EasyTier/EasyTier
+          # 最新 release tag 写入 version.mk（luci-app-easytier 仓库最新 tag 仍停在 v2.6.4，
+          # 落后于核心发布），版本未变时 OpenWrt 构建戳/缓存自动复用，无需改缓存 key。
           git clone --depth 1 https://github.com/EasyTier/luci-app-easytier package/easytier
-          git -C package/easytier checkout 309d79da3c7672ee7ad68e91def2393e0f19cc28
+          ET_VER=$(curl -fsSL --max-time 30 https://api.github.com/repos/EasyTier/EasyTier/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))' 2>/dev/null || true)
+          case "$ET_VER" in
+            [0-9]*.*) sed -i "s/^EASYTIER_VERSION=.*/EASYTIER_VERSION=$ET_VER/" package/easytier/version.mk ;;
+            *) echo "::warning::EasyTier latest tag 查询失败，沿用 version.mk 默认版本"; ET_VER=$(grep '^EASYTIER_VERSION=' package/easytier/version.mk | cut -d= -f2) ;;
+          esac
+          echo "EasyTier core version: $ET_VER"
           # PassWall2 替换 PassWall：删除上游 luci feed 的 luci-app-passwall，避免两套 LuCI
           # 代理入口/防火墙规则冲突，也防止 CONFIG_LUCI_LANG_zh_Hans 把 passwall 翻译包重新拉回
           rm -rf feeds/luci/applications/luci-app-passwall
