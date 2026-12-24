@@ -96,15 +96,14 @@ jobs:
           # 来自 sbwml/luci-app-mosdns v5 feed；删除官方 packages feed 的同名包，
           # 避免 APK 同名文件冲突（硬错误）。
           rm -rf feeds/packages/net/mosdns
-          # luci-app-mosdns 依赖 v2ray-geoip/geosite：删除官方 v2ray-geodata，换 sbwml 版（geodata feed）
+          # 删除官方 v2ray-geodata：v2ray-geoip/geosite 现由 PassWall2 官方预编译包提供
+          # （避免同名包冲突；mosdns 源码接入保留，需要打包时再启用 geodata）
           rm -rf feeds/packages/net/v2ray-geodata
-          # mosDNS 三件套 + v2ray geodata 按 sbwml README 官方方式克隆进 package/ 树：
+          # mosdns 三件套按 sbwml README 官方方式克隆进 package/ 树：
           # 其仓库为根级 Makefile/多包混合布局，feed 扫描器无法索引（首建中 geodata feed
           # 被整体忽略、mosdns 核心包静默丢失导致 APK 选包失败），package/ 树扫描无此问题
           git clone --depth 1 -b v5 https://github.com/sbwml/luci-app-mosdns package/mosdns
           git -C package/mosdns checkout a8a6caffe04167dbb17407a63463eb4ce7243873
-          git clone --depth 1 https://github.com/sbwml/v2ray-geodata package/v2ray-geodata
-          git -C package/v2ray-geodata checkout 2e3845caae172326f02b3406048c7a3613f3dee5
           # mosdns v5.3.4 go.mod 要求 go>=1.24.9，官方 golang 可能偏旧：按 wrt_release 换 sbwml golang 27.x
           rm -rf feeds/packages/lang/golang
           git clone --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang feeds/packages/lang/golang
@@ -126,18 +125,16 @@ jobs:
           # PassWall2 替换 PassWall：删除上游 luci feed 的 luci-app-passwall，避免两套 LuCI
           # 代理入口/防火墙规则冲突，也防止 CONFIG_LUCI_LANG_zh_Hans 把 passwall 翻译包重新拉回
           rm -rf feeds/luci/applications/luci-app-passwall
-          # luci-app-passwall2 仓库为根级单包布局（luci-app-passwall2/Makefile），与 easytier
-          # 一样克隆进 package/ 树并锁定 commit；其 v2ray-geoip/geosite 依赖由上方 sbwml
-          # package/v2ray-geodata 提供，xray-core/sing-box/geoview/lyaml 等来自官方 packages
-          git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall2 package/passwall2
-          git -C package/passwall2 checkout 54856294f61fae9bf7e8ae16d43db79a7cb5bd40
-          # passwall2 默认启用 ShadowsocksR Libev 客户端，但官方 packages feed 不含
-          # shadowsocksr-libev；仅取 passwall 官方配套包仓库的该子目录，避免整套 feed 覆盖
-          # 官方同名包（geoview/xray-core/sing-box/smartdns 等）
-          git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages package/passwall-packages
-          git -C package/passwall-packages checkout 2aa6a1db882bc0d3d00d2a74d39c343b4dbcebbe
-          mv package/passwall-packages/shadowsocksr-libev package/shadowsocksr-libev
-          rm -rf package/passwall-packages
+          # 删除 feeds 中与 PassWall2 官方预编译包同名的源码包，避免重复包定义；
+          # 预编译包由下方 Resolve/Expand PassWall2 prebuilt 步骤写入 package/passwall2-prebuilt/
+          rm -rf feeds/packages/net/sing-box \
+            feeds/packages/net/xray-core \
+            feeds/packages/net/shadowsocks-rust \
+            feeds/packages/net/simple-obfs \
+            feeds/packages/net/v2ray-plugin \
+            feeds/packages/net/chinadns-ng \
+            feeds/packages/net/geoview \
+            feeds/packages/net/tcping
           # fix: rust host 编译时 rust-lang ci-artifacts 404（rustc 1.96.1 无预编译 LLVM），
           # 改为源码编译 LLVM（与官方 master packages feed 现状一致）。
           # 借鉴 ponwrt-AN7581：grep 前置防御——feed 升级后若上游改写/迁移该行，
@@ -158,6 +155,38 @@ jobs:
           # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，供 MaoFan 仪表盘月度/协议级流量统计使用（不打包 LuCI 前端）
           printf '%s\n' '#!/bin/sh' '[ -x /etc/init.d/nlbwmon ] || exit 0' '/etc/init.d/nlbwmon enable' '/etc/init.d/nlbwmon restart' 'exit 0' > package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
           chmod +x package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
+
+      # ===== PassWall2 官方预编译包（动态最新 tag，按 tag 缓存）=====
+      # 固件为 CONFIG_USE_APK=y（APK 包管理器）；官方 Release 同时发布 ipk 与 apk，
+      # 此处以官方 IPK 为输入提取二进制与 control 元数据，生成 package/ 包目录，再由
+      # OpenWrt 构建系统按 CONFIG_USE_APK=y 重新打包成 APK（二进制与官方 APK 同源一致，
+      # 避免直接解析 APK 的 ADB 二进制格式）。按 tag 缓存展开产物，相同 tag 零下载零重编。
+      - name: Resolve PassWall2 latest tag
+        id: pw2tag
+        run: |
+          TAG=$(curl -fsSL --max-time 30 https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall2/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+          echo "PassWall2 latest release: $TAG"
+          echo "pw2_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Restore PassWall2 prebuilt packages
+        id: pw2cache
+        uses: actions/cache/restore@v5
+        with:
+          path: package/passwall2-prebuilt
+          key: pw2-prebuilt-aarch64_generic-${{ steps.pw2tag.outputs.pw2_tag }}
+
+      - name: Expand PassWall2 prebuilt packages
+        if: steps.pw2cache.outputs.cache-hit != 'true'
+        run: python3 .github/scripts/passwall2_prebuilt.py
+
+      - name: Save PassWall2 prebuilt packages
+        if: >-
+          success() && steps.pw2cache.outputs.cache-hit != 'true' &&
+          github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: package/passwall2-prebuilt
+          key: pw2-prebuilt-aarch64_generic-${{ steps.pw2tag.outputs.pw2_tag }}
 
       # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
       # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
@@ -609,14 +638,29 @@ jobs:
           CONFIG_PACKAGE_luci-app-smartdns=y
           CONFIG_PACKAGE_adguardhome=y
           CONFIG_PACKAGE_luci-app-adguardhome=y
-          # PassWall2（界面=Openwrt-Passwall/openwrt-passwall2 锁定 commit，核心/依赖来自上游
-          # packages + sbwml v2ray-geodata + shadowsocksr-libev；中文翻译随 LUCI_LANG_zh_Hans 自动选中）
+          # PassWall2（官方最新 release 全量预编译包，由 OpenWrt 按 CONFIG_USE_APK=y 打包为 APK）
           CONFIG_PACKAGE_luci-app-passwall2=y
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
+          CONFIG_PACKAGE_xray-core=y
+          CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_shadowsocks-rust-sslocal=y
+          CONFIG_PACKAGE_shadowsocksr-libev-ssr-local=y
+          CONFIG_PACKAGE_shadowsocksr-libev-ssr-redir=y
+          CONFIG_PACKAGE_simple-obfs-client=y
+          CONFIG_PACKAGE_v2ray-plugin=y
+          CONFIG_PACKAGE_chinadns-ng=y
+          CONFIG_PACKAGE_geoview=y
+          CONFIG_PACKAGE_tcping=y
+          CONFIG_PACKAGE_v2ray-geoip=y
+          CONFIG_PACKAGE_v2ray-geosite=y
+          # libcronet 已无需源码编译（sing-box 使用官方预编译包），显式关闭避免包级缓存校验误判
+          # CONFIG_PACKAGE_libcronet is not set
           # usque（本体+界面均为 usque feed）
           CONFIG_PACKAGE_usque=y
           CONFIG_PACKAGE_luci-app-usque=y
           # EasyTier（去中心化异地组网：核心 easytier + LuCI 界面 luci-app-easytier，
-          # 均来自官方 EasyTier/luci-app-easytier 锁定 commit；中文翻译随 LUCI_LANG_zh_Hans 自动选中）
+          # LuCI 跟踪官方 main，核心版本动态取 EasyTier/EasyTier 最新 release tag；
+          # 中文翻译随 LUCI_LANG_zh_Hans 自动选中）
           CONFIG_PACKAGE_kmod-tun=y
           CONFIG_PACKAGE_easytier=y
           CONFIG_PACKAGE_luci-app-easytier=y
