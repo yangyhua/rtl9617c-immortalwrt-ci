@@ -233,14 +233,38 @@ static int te_pol_profile_read(struct rtl_te_flow *te, u32 acc,
 	return te_table_access(te, acc, idx_bits, false, idx, words, 3);
 }
 
+static unsigned long *te_pol_live_slots(struct rtl_te_flow *te, u32 acc,
+					unsigned int *limit)
+{
+	if (acc == L3TE_POL_FLOW_ACC) {
+		*limit = L3TE_POL_FLOW_SLOTS;
+		return te->te_flow_live_slots;
+	}
+	if (acc == L3TE_POL_GRP_ACC) {
+		*limit = L3TE_POL_GRP_SLOTS;
+		return te->te_group_live_slots;
+	}
+	return NULL;
+}
+
 static int te_pol_profile_write(struct rtl_te_flow *te, u32 acc,
 				unsigned int idx_bits, unsigned int idx,
 				const u32 words[3])
 {
+	unsigned long *live;
+	unsigned int limit;
 	u32 tmp[3];
+	int ret;
 
 	memcpy(tmp, words, sizeof(tmp));
-	return te_table_access(te, acc, idx_bits, true, idx, tmp, 3);
+	ret = te_table_access(te, acc, idx_bits, true, idx, tmp, 3);
+	if (ret)
+		return ret;
+	live = te_pol_live_slots(te, acc, &limit);
+	if (!live || idx >= limit)
+		return 0;
+	__assign_bit(idx, live, !te_policer_idle(words));
+	return 0;
 }
 
 /*
@@ -248,28 +272,26 @@ static int te_pol_profile_write(struct rtl_te_flow *te, u32 acc,
  * register of a bank is shared by L3TE_POL_BANK_SLOTS slots, so its value may
  * not change while a sibling depends on it.
  */
-static int te_bank_scan(struct rtl_te_flow *te, u32 acc, unsigned int idx_bits,
-			unsigned int first, unsigned int skip, bool *busy)
+static void te_bank_scan(struct rtl_te_flow *te, u32 acc, unsigned int first,
+			 unsigned int skip, bool *busy)
 {
-	unsigned int i;
-	u32 words[3];
-	int ret;
+	const unsigned long *live;
+	unsigned int limit, i;
 
 	*busy = false;
+	live = te_pol_live_slots(te, acc, &limit);
+	if (!live)
+		return;
 	for (i = 0; i < L3TE_POL_BANK_SLOTS; i++) {
 		unsigned int idx = first + i;
 
 		if (idx == skip)
 			continue;
-		ret = te_pol_profile_read(te, acc, idx_bits, idx, words);
-		if (ret)
-			return ret;
-		if (!te_policer_idle(words)) {
+		if (idx < limit && test_bit(idx, live)) {
 			*busy = true;
 			break;
 		}
 	}
-	return 0;
 }
 
 /*
@@ -284,11 +306,9 @@ static int te_bank_cfg_set(struct rtl_te_flow *te, u32 cfg_reg, u32 acc,
 	unsigned int first = slot & ~(L3TE_POL_BANK_SLOTS - 1u);
 	bool busy;
 	u32 cfg;
-	int ret;
 
-	ret = te_bank_scan(te, acc, idx_bits, first, slot, &busy);
-	if (ret)
-		return ret;
+	(void)idx_bits;
+	te_bank_scan(te, acc, first, slot, &busy);
 
 	cfg = te_read(te, cfg_reg);
 	if (enable) {
@@ -3879,6 +3899,11 @@ static int te_hostpol_cmd_add(struct rtl_te_flow *te, char **tok,
 		return -EINVAL;
 	if (ivm > U8_MAX || egm > U8_MAX)
 		return -EINVAL;
+	if ((ivm != RTL_TE_HOSTPOL_VMETER_AUTO &&
+	     ivm >= RTL_TE_HOSTPOL_VMETERS) ||
+	    (egm != RTL_TE_HOSTPOL_VMETER_AUTO &&
+	     egm >= RTL_TE_HOSTPOL_VMETERS))
+		return -EINVAL;
 
 	return rtl_te_hostpol_add_vmeter(te, mac, ingress, egress, (u8)ivm,
 					 (u8)egm);
@@ -4141,6 +4166,8 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 			break;
 		tok[ntok++] = token;
 	}
+	if (te_next_token(&cur))
+		return -EINVAL;
 
 	if (!strcmp(cmd, "enable") && ntok == 1) {
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
@@ -4256,6 +4283,7 @@ static void te_flow_debugfs_exit(struct rtl_te_flow *te)
 int rtl_te_flow_init(struct rtl9617c_ni *ni)
 {
 	struct rtl_te_flow *te = &ni->te;
+	unsigned int i;
 	u32 glb;
 
 	memset(te, 0, sizeof(*te));
@@ -4271,6 +4299,23 @@ int rtl_te_flow_init(struct rtl9617c_ni *ni)
 		   RTL_TE_HOSTPOL_SLOT_END - RTL_TE_AUDIT_DUMMY_POL1 + 1u);
 	te->dev = ni->dev;
 	te->regs = ni->regs;
+
+	for (i = 0; i < L3TE_POL_FLOW_SLOTS; i++) {
+		u32 words[3];
+
+		if (!te_pol_profile_read(te, L3TE_POL_FLOW_ACC,
+					 L3TE_POL_FLOW_IDX_BITS, i, words) &&
+		    !te_policer_idle(words))
+			set_bit(i, te->te_flow_live_slots);
+	}
+	for (i = 0; i < L3TE_POL_GRP_SLOTS; i++) {
+		u32 words[3];
+
+		if (!te_pol_profile_read(te, L3TE_POL_GRP_ACC,
+					 L3TE_POL_GRP_IDX_BITS, i, words) &&
+		    !te_policer_idle(words))
+			set_bit(i, te->te_group_live_slots);
+	}
 
 	/* Record, do not program.  NE 0x9004 bit25 is global hardware state
 	 * and the driver has no boot-time evidence for changing it, so the
@@ -4302,11 +4347,11 @@ void rtl_te_flow_exit(struct rtl9617c_ni *ni)
 	struct rtl_te_flow *te = &ni->te;
 	unsigned int flow, group, host;
 
+	te_flow_debugfs_exit(te);
 	mutex_lock(&te->audit_ctl_lock);
 	WRITE_ONCE(te->audit_enabled, false);
 	cancel_delayed_work_sync(&te->audit_poll_work);
 	mutex_unlock(&te->audit_ctl_lock);
-	te_flow_debugfs_exit(te);
 	/* POL1 0xA0..0xFF is reserved for host policing and is always marked,
 	 * so only the flow half of the bitmap says anything about leaks.
 	 */

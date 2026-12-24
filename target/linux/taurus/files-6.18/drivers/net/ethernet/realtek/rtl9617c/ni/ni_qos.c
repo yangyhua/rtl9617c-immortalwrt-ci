@@ -144,7 +144,7 @@ static void rtl_ni_ge_apply_eee_hw(struct rtl9617c_ni *ni, unsigned int id,
 	if (!rtl_ni_is_ge(id))
 		return;
 
-	cnt = timer_us ? min_t(u32, timer_us * 125U, 0xfffffU) :
+	cnt = timer_us ? (u32)min_t(u64, (u64)timer_us * 125ULL, 0xfffffULL) :
 			 EEE_LPI_TXFIFO_EMPTY_DFT;
 	val = (enable ? (EEE_LPI_TX_EN | EEE_LPI_STOP_TXCLK) : 0U) |
 	      FIELD_PREP(EEE_LPI_TXFIFO_EMPTY_MASK, cnt);
@@ -406,6 +406,38 @@ static int l3te_port_shaper_set_locked(struct rtl9617c_ni *ni,
 	return l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
 }
 
+static int l2te_port_shaper_restore_locked(struct rtl9617c_ni *ni,
+					   unsigned int port_id,
+					   u32 data0, u32 data1)
+{
+	int ret;
+
+	ret = l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
+	if (ret)
+		return ret;
+	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA0, data0);
+	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA1, data1);
+	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_ACCESS,
+		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (port_id & 0xfU));
+	return l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
+}
+
+static int l3te_port_shaper_restore_locked(struct rtl9617c_ni *ni,
+					   unsigned int dq_port,
+					   u32 data0, u32 data1)
+{
+	int ret;
+
+	ret = l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
+	if (ret)
+		return ret;
+	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA0, data0);
+	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA1, data1);
+	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_ACCESS,
+		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (dq_port & 0x1fU));
+	return l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
+}
+
 static void te_policer_pack_words(u64 cir_kbps, u64 pir_kbps, u32 burst_bytes,
 				  u32 *data0, u32 *data1, u32 *data2)
 {
@@ -624,58 +656,111 @@ static bool ni_port_uses_lan_dq(struct rtl9617c_ni *ni, unsigned int port_id)
 	       (rtl_ni_is_ge(port_id) || port_id == RTL_NI_PORT_P6);
 }
 
+static void qos_tbf_rollback_l2_locked(struct rtl9617c_ni *ni, u8 port_id,
+				       bool had_old, u32 d0, u32 d1)
+{
+	if (had_old)
+		l2te_port_shaper_restore_locked(ni, port_id, d0, d1);
+	else
+		l2te_port_shaper_set_locked(ni, port_id, false, 0, 0);
+}
+
+static void qos_tbf_rollback_l3_locked(struct rtl9617c_ni *ni, u8 port_id,
+				       bool had_old, u32 d0, u32 d1)
+{
+	if (had_old)
+		l3te_port_shaper_restore_locked(ni, NI_LAN_DQ_PORT(port_id),
+						d0, d1);
+	else
+		l3te_port_shaper_set_locked(ni, NI_LAN_DQ_PORT(port_id),
+					    false, 0, 0);
+}
+
+static int qos_tbf_replace(struct rtl9617c_ni_port *port,
+			   const struct tc_tbf_qopt_offload *tbf)
+{
+	struct rtl9617c_ni *ni = port->ni;
+	bool dq = ni_port_uses_lan_dq(ni, port->id);
+	bool had_old = qos_st.tbf_handle[port->id] != 0;
+	u32 old_l2_d0 = 0, old_l2_d1 = 0;
+	u32 old_l3_d0 = 0, old_l3_d1 = 0;
+	u64 kbps;
+	int ret;
+
+	kbps = max_t(u64,
+		     div_u64(tbf->replace_params.rate.rate_bytes_ps, 125ULL),
+		     1ULL);
+	if (had_old) {
+		ret = l2te_port_shaper_read_locked(ni, port->id,
+						   &old_l2_d0, &old_l2_d1);
+		if (ret)
+			return ret;
+		if (dq) {
+			ret = l3te_port_shaper_read_locked(ni,
+							   NI_LAN_DQ_PORT(port->id),
+							   &old_l3_d0,
+							   &old_l3_d1);
+			if (ret)
+				return ret;
+		}
+	}
+	ret = l2te_port_shaper_set_locked(ni, port->id, true, kbps,
+					  tbf->replace_params.max_size);
+	if (ret)
+		goto err_l2;
+	if (dq) {
+		ret = l3te_port_shaper_set_locked(ni,
+						  NI_LAN_DQ_PORT(port->id),
+						  true, kbps,
+						  tbf->replace_params.max_size);
+		if (ret)
+			goto err_l3;
+	}
+	qos_st.tbf_handle[port->id] = tbf->handle;
+	return 0;
+
+err_l3:
+	qos_tbf_rollback_l3_locked(ni, port->id, had_old, old_l3_d0,
+				   old_l3_d1);
+err_l2:
+	qos_tbf_rollback_l2_locked(ni, port->id, had_old, old_l2_d0,
+				   old_l2_d1);
+	return ret;
+}
+
+static int qos_tbf_destroy(struct rtl9617c_ni_port *port, u32 handle)
+{
+	struct rtl9617c_ni *ni = port->ni;
+	int ret, ret_l3 = 0;
+
+	if (qos_st.tbf_handle[port->id] != handle)
+		return 0;
+	qos_st.tbf_handle[port->id] = 0;
+	ret = l2te_port_shaper_set_locked(ni, port->id, false, 0, 0);
+	if (ni_port_uses_lan_dq(ni, port->id))
+		ret_l3 = l3te_port_shaper_set_locked(ni,
+						     NI_LAN_DQ_PORT(port->id),
+						     false, 0, 0);
+	if (!ret)
+		ret = ret_l3;
+	return ret;
+}
+
 static int qos_setup_tbf(struct rtl9617c_ni_port *port,
 			 struct tc_tbf_qopt_offload *tbf)
 {
-	struct rtl9617c_ni *ni = port->ni;
-	u64 kbps;
-	int ret = 0, ret_l3 = 0;
-
 	if (!tbf || port->id >= NI_MAX_PORT_SLOTS || tbf->parent != TC_H_ROOT)
 		return -EOPNOTSUPP;
 
 	ASSERT_RTNL();
 	switch (tbf->command) {
 	case TC_TBF_REPLACE:
-		kbps = max_t(u64,
-			     div_u64(tbf->replace_params.rate.rate_bytes_ps * 8ULL,
-				     1000ULL),
-			     1ULL);
-		ret = l2te_port_shaper_set_locked(ni, port->id, true, kbps,
-						  tbf->replace_params.max_size);
-		if (ret)
-			break;
-		if (ni_port_uses_lan_dq(ni, port->id)) {
-			ret = l3te_port_shaper_set_locked(ni,
-							  NI_LAN_DQ_PORT(port->id),
-							  true, kbps,
-							  tbf->replace_params.max_size);
-			if (ret) {
-				if (!qos_st.tbf_handle[port->id])
-					l2te_port_shaper_set_locked(ni, port->id,
-								    false, 0, 0);
-				break;
-			}
-		}
-		qos_st.tbf_handle[port->id] = tbf->handle;
-		break;
+		return qos_tbf_replace(port, tbf);
 	case TC_TBF_DESTROY:
-		if (qos_st.tbf_handle[port->id] != tbf->handle)
-			break;
-		qos_st.tbf_handle[port->id] = 0;
-		ret = l2te_port_shaper_set_locked(ni, port->id, false, 0, 0);
-		if (ni_port_uses_lan_dq(ni, port->id))
-			ret_l3 = l3te_port_shaper_set_locked(ni,
-							     NI_LAN_DQ_PORT(port->id),
-							     false, 0, 0);
-		if (!ret)
-			ret = ret_l3;
-		break;
+		return qos_tbf_destroy(port, tbf->handle);
 	default:
-		ret = -EOPNOTSUPP;
-		break;
+		return -EOPNOTSUPP;
 	}
-	return ret;
 }
 
 static int qos_setup_mqprio(struct rtl9617c_ni_port *port,

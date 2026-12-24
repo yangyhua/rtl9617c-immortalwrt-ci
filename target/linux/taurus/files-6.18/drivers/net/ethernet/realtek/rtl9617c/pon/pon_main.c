@@ -17,6 +17,8 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/rtnetlink.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 #include "pon/pon.h"
 #include "pon/pon_priv.h"
@@ -129,6 +131,22 @@ int rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 	return ret;
 }
 
+void rtl_pon_clear_keys(struct rtl9617c_pon *pon)
+{
+	spin_lock_bh(&pon->omci_key_lock);
+	pon->xgpon_key_ready = false;
+	spin_unlock_bh(&pon->omci_key_lock);
+	pon->xgpon_key_valid = 0;
+	pon->xgpon_key_state = 0;
+	pon->xgpon_active_key = 0;
+	pon->omci_master_key_valid = false;
+	memzero_explicit(pon->xgpon_kek, sizeof(pon->xgpon_kek));
+	memzero_explicit(pon->xgpon_ploam_ik, sizeof(pon->xgpon_ploam_ik));
+	memzero_explicit(pon->xgpon_encrypted_key, sizeof(pon->xgpon_encrypted_key));
+	memzero_explicit(pon->xgpon_key_name, sizeof(pon->xgpon_key_name));
+	memzero_explicit(pon->omci_master_key, sizeof(pon->omci_master_key));
+	memzero_explicit(pon->xgpon_tag, sizeof(pon->xgpon_tag));
+}
 
 static ssize_t fe_show(struct device *device, struct device_attribute *attribute, char *buffer)
 {
@@ -332,7 +350,7 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 		pon->bosa_dev = &client->dev;
 		if (!device_link_add(dev, pon->bosa_dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
 			put_device(&client->dev);
-			return -ENOMEM;
+			return -EPROBE_DEFER;
 		}
 		put_device(&client->dev);
 	}
@@ -353,7 +371,7 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 		pon->ni_dev = &engine->dev;
 		if (!device_link_add(dev, pon->ni_dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
 			put_device(&engine->dev);
-			return -ENOMEM;
+			return -EPROBE_DEFER;
 		}
 		put_device(&engine->dev);
 	}
@@ -411,9 +429,17 @@ static int rtl9617c_pon_probe(struct platform_device *pdev)
 				return PTR_ERR(pon->control);
 		}
 	}
-	pon->mac = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(pon->mac))
-		return PTR_ERR(pon->mac);
+	{
+		struct resource *mac_res;
+
+		mac_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		if (!mac_res)
+			return -EINVAL;
+		pon->mac_size = resource_size(mac_res);
+		pon->mac = devm_ioremap_resource(dev, mac_res);
+		if (IS_ERR(pon->mac))
+			return PTR_ERR(pon->mac);
+	}
 	pon->epon_control = devm_platform_ioremap_resource(pdev, 2);
 	if (IS_ERR(pon->epon_control))
 		return PTR_ERR(pon->epon_control);
@@ -510,6 +536,11 @@ static void rtl9617c_pon_remove(struct platform_device *pdev)
 	pon_debug_remove(pon);
 	rtl_pon_oam_remove(pon);
 	rtl_pon_omci_remove(pon);
+	mutex_lock(&pon->control_lock);
+	mutex_lock(&pon->lock);
+	rtl_pon_clear_keys(pon);
+	mutex_unlock(&pon->lock);
+	mutex_unlock(&pon->control_lock);
 }
 
 static const struct of_device_id rtl9617c_pon_of_match[] = {

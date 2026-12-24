@@ -313,6 +313,8 @@ static int rtl_bosa_apply_calibration(struct rtl_bosa *bosa, const struct rtl_bo
 	cell = nvmem_cell_get(&bosa->client->dev, "calibration");
 	if (IS_ERR(cell)) {
 		ret = PTR_ERR(cell);
+		if (ret == -EPROBE_DEFER)
+			ret = -EAGAIN;
 		return ret == -ENOENT ? -ENODATA : ret;
 	}
 	data = nvmem_cell_read(cell, &length);
@@ -442,7 +444,7 @@ static int rtl_bosa_configure(struct rtl_bosa *bosa)
 			goto restore;
 		}
 		if (ret == -EOPNOTSUPP)
-			dev_warn(&bosa->client->dev,
+			dev_dbg(&bosa->client->dev,
 				 "BOSA %s has no calibration sequence, using module EEPROM\n",
 				 bosa->profile->name);
 		bosa->calibration = RTL_BOSA_CAL_EEPROM;
@@ -476,15 +478,27 @@ unlock:
 
 int rtl9617c_bosa_prepare(struct device *device)
 {
-	return rtl_bosa_configure(dev_get_drvdata(device));
+	struct rtl_bosa *bosa;
+
+	if (!device)
+		return -EINVAL;
+	bosa = dev_get_drvdata(device);
+	if (!bosa)
+		return -ENODEV;
+	return rtl_bosa_configure(bosa);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_bosa_prepare);
 
 ssize_t rtl9617c_bosa_state(struct device *dev, char *buf)
 {
-	struct rtl_bosa *bosa = dev_get_drvdata(dev);
+	struct rtl_bosa *bosa;
 	ssize_t ret;
 
+	if (!dev)
+		return -EINVAL;
+	bosa = dev_get_drvdata(dev);
+	if (!bosa)
+		return -ENODEV;
 	mutex_lock(&bosa->lock);
 	ret = sysfs_emit(buf, "configured=%u model=%s eeprom=%u calibration=%s writes=%u error=%d identity=%02x/%02x/%02x\n",
 		bosa->configured, bosa->profile ? bosa->profile->name : "unknown",
@@ -505,11 +519,16 @@ DEVICE_ATTR_RO(configure);
 
 ssize_t rtl9617c_bosa_diagnostics(struct device *dev, char *buf)
 {
-	struct rtl_bosa *bosa = dev_get_drvdata(dev);
+	struct rtl_bosa *bosa;
 	u8 data[14];
 	unsigned int index;
 	int ret;
 
+	if (!dev)
+		return -EINVAL;
+	bosa = dev_get_drvdata(dev);
+	if (!bosa)
+		return -ENODEV;
 	mutex_lock(&bosa->lock);
 	for (index = 0; index < ARRAY_SIZE(data); index++) {
 		ret = rtl_bosa_read(bosa, 0x60 + index, &data[index]);

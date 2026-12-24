@@ -82,7 +82,7 @@ static u32 rtl_pon_llid_mask(struct rtl9617c_pon *pon)
 	return GENMASK(pon->llid_count - 1, 0);
 }
 
-static int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon, unsigned int mac)
+int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon, unsigned int mac)
 {
 	unsigned int i;
 	int ret;
@@ -133,7 +133,7 @@ static void rtl_mpcp_write(void *context, unsigned int reg, unsigned int value)
 
 void rtl_mpcp_refresh(struct rtl9617c_pon *pon)
 {
-	u32 flags = readl(pon->mac + MPCP_IRQ) & MPCP_EVENT_MASK;
+	u32 flags = readl(pon->mac + MPCP_IRQ) & readl(pon->mac + MPCP_IE);
 	u32 registered;
 	unsigned int i;
 	const struct rtl_mpcp_io io = {pon, rtl_mpcp_read, rtl_mpcp_write};
@@ -262,7 +262,7 @@ static irqreturn_t rtl_mpcp_irq_thread(int irq, void *data)
 		pon->optical_irq_count++;
 		writel(optical, pon->optical_irq);
 		if (rtl_pon_mode_is_epon(pon->mode) && pon->mac_prepared &&
-		    rtl_pon_epon_mac_ready(pon))
+		    rtl_pon_epon_mac_ready(pon) && pon->mpcp_enabled)
 			rtl_mpcp_refresh(pon);
 		else if (pon->mode == RTL_PON_XGPON || pon->mode == RTL_PON_XGSPON)
 			rtl_pon_xgpon_optical_irq(pon, optical);
@@ -272,7 +272,8 @@ static irqreturn_t rtl_mpcp_irq_thread(int irq, void *data)
 			if (rtl_pon_epon_mac_ready(pon)) {
 				pon->mpcp_irq_count++;
 				rtl_epon_link_events(pon);
-				rtl_mpcp_refresh(pon);
+				if (pon->mpcp_enabled)
+					rtl_mpcp_refresh(pon);
 				writel(BIT(3), pon->mac + GLB_IRQ);
 			}
 		} else if (pon->mode == RTL_PON_GPON) {

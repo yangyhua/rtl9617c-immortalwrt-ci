@@ -27,6 +27,7 @@ static inline void rtl_pon_wr(struct rtl9617c_pon *pon, u32 reg, u32 value)
 #define RTL_PON_CTRL_PTP_RST_N		BIT(3)
 #define RTL_PON_CTRL_PUC_RST_N		BIT(8)
 #define RTL_PON_CTRL_PDC_RST_N		BIT(9)
+#define RTL_PON_CTRL_MASK		0x30f
 
 /* GLOBAL_EPON_CNTL (0xf4320074) reset_n mask released by rtl_epon_csr_reset(). */
 #define RTL_EPON_CTRL_RST_N_MASK	(GENMASK(3, 0) | GENMASK(7, 5))
@@ -154,6 +155,7 @@ void rtl_pon_mib_init(struct rtl9617c_pon *pon);
 void rtl_pon_mib_stop(struct rtl9617c_pon *pon);
 void rtl_pon_mib_get_stats64(struct rtl9617c_pon *pon, struct net_device *dev,
 			     struct rtnl_link_stats64 *stats);
+void rtl_pon_clear_keys(struct rtl9617c_pon *pon);
 
 /*
  * Register window map. Each name is "<window>_<offset>": the offset is

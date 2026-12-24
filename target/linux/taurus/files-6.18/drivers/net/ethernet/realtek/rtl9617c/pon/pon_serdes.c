@@ -45,9 +45,11 @@ void rtl_pon_update(void __iomem *reg, u32 mask, u32 value)
 	writel((readl(reg) & ~mask) | value, reg);
 }
 
-static int rtl_pon_profile_validate(const struct firmware *fw)
+static int rtl_pon_profile_validate(const struct rtl9617c_pon *pon,
+				    const struct firmware *fw)
 {
 	u32 rows;
+	u64 total_delay = 0;
 	unsigned int i;
 
 	if (fw->size < 12 || memcmp(fw->data, "TPON", 4) ||
@@ -60,7 +62,11 @@ static int rtl_pon_profile_validate(const struct firmware *fw)
 		u32 offset = get_unaligned_le32(fw->data + 12 + i * 12);
 		u32 delay = get_unaligned_le32(fw->data + 20 + i * 12);
 
-		if (offset >= 0xc000 || (offset & 3) || delay > 1000000)
+		if (offset < 0xa000 || (offset & 3) || offset > pon->mac_size ||
+		    pon->mac_size - offset < sizeof(u32) || delay > 1000000)
+			return -EINVAL;
+		total_delay += delay;
+		if (total_delay > 5000000)
 			return -EINVAL;
 	}
 	return 0;
@@ -76,7 +82,9 @@ static void rtl_pon_profile_load(struct rtl9617c_pon *pon, const struct firmware
 		u32 delay = get_unaligned_le32(record + 8);
 
 		writel(get_unaligned_le32(record + 4), pon->mac + get_unaligned_le32(record));
-		if (delay >= 1000)
+		if (delay >= 20000)
+			msleep(delay / 1000);
+		else if (delay >= 1000)
 			usleep_range(delay, delay + 100);
 		else
 			udelay(delay);
@@ -201,7 +209,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	ret = request_firmware_direct(&fw, configuration->profile, pon->dev);
 	if (ret)
 		return ret;
-	ret = rtl_pon_profile_validate(fw);
+	ret = rtl_pon_profile_validate(pon, fw);
 	if (ret)
 		goto release;
 	ret = rtl_pon_stop_locked(pon);
@@ -217,6 +225,15 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 		goto release;
 	}
 	cancel_delayed_work_sync(&pon->serdes_work);
+	if (rtl_pon_mode_is_epon(pon->mode) && !epon && pon->llid_count > 1) {
+		ret = rtl_pon_oam_resize(pon, 1);
+		if (ret) {
+			mutex_lock(&pon->lock);
+			pon->serdes_error = ret;
+			mutex_unlock(&pon->lock);
+			goto release;
+		}
+	}
 	mutex_lock(&pon->lock);
 	pon->xgpon_auto_recover = false;
 	pon->xgpon_auto_recover_retries = 0;
@@ -230,6 +247,15 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	/* Original family deinit resets both data blocks before the new mode. */
 	rtl_pon_ctrl_update(pon, BIT(8) | BIT(9), 0);
 	msleep(100);
+	if (rtl_pon_mode_is_epon(pon->mode) && !epon) {
+		pon->epon_llid_cleanup &= BIT(0);
+		pon->registered &= BIT(0);
+		pon->waiting &= BIT(0);
+		pon->epon_holdover_enabled &= BIT(0);
+		pon->epon_holdover_pending &= BIT(0);
+		pon->epon_holdover_active &= BIT(0);
+		WRITE_ONCE(pon->llid_count, 1);
+	}
 	pon->mode = mode;
 	pon->puc_agr_en = false;
 	pon->puc_agr_kbps = 0;

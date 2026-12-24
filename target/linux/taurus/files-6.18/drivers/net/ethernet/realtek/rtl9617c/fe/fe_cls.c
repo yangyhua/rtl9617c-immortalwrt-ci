@@ -332,7 +332,7 @@ static void cls_pack_full(u32 even[RTL_FE_CLS_KEY_WORDS],
 
 	/* Initialize KEY6 wildcard masks ("don't-care" = 1) per ca-ne.ko. */
 	even[0] = ~0U;
-	even[1] = GENMASK(19, 0) | (0xfU << 25);
+	even[1] = GENMASK(19, 0) | BIT(20) | (0xfU << 25) | BIT(21) | BIT(23);
 	for (i = 0; i < 8; i++)
 		odd[i] = ~0U;
 	odd[8] = GENMASK(26, 0);
@@ -758,6 +758,7 @@ static int cls_cmd_add(struct rtl_fe *fe, char *cursor)
 
 	r.profile = 1;			/* default LAN profile */
 	r.rslt_type = 1;		/* safe coexistence with default FIB(0) & tunnels(3) */
+	r.pri = 7;
 	r.l4_port_mode = 7;		/* wildcard */
 	r.action = CLS_ACT_DROP;
 
@@ -1001,9 +1002,9 @@ static int cls_cmd_add(struct rtl_fe *fe, char *cursor)
 		unsigned int max_p = r.is_ipv6 ? 128U : 32U;
 
 		if (plen)
-			r.pri = min(14U, (plen * 14U) / max_p);
-		else
-			r.pri = 7;
+			r.pri = max(1U, min(14U, (plen * 14U) / max_p));
+		else if (r.has_dst || r.has_src)
+			r.pri = 0;
 		if (rslt_set && r.rslt_type == 3)
 			r.pri = 15;
 	}

@@ -12,6 +12,7 @@
 #define FE_ITU_TCI_VID			GENMASK(11, 0)
 #define FE_ITU_TCI_DEI			BIT(12)
 #define FE_ITU_TCI_PCP_SHIFT		13
+#define FE_ITU_SEARCH_LIMIT		16384U
 
 struct rtl_fe_itu_result {
 	const struct rtl_itu_path *path;
@@ -129,7 +130,7 @@ static int rtl_fe_itu_invariant(const struct rtl_itu_paths *paths,
 				unsigned int gem, struct rtl_fe_itu_result *result)
 {
 	unsigned int deps = rtl_fe_itu_dependencies(paths);
-	unsigned int variants, dscps, criteria, v, d, c;
+	unsigned int variants, dscps, criteria, v, d, c, work = 0;
 	bool first = true, constant = true, pass = true;
 
 	if (prototype->count > 2)
@@ -165,6 +166,8 @@ static int rtl_fe_itu_invariant(const struct rtl_itu_paths *paths,
 					input.criteria = c;
 				}
 
+				if (++work > FE_ITU_SEARCH_LIMIT)
+					return -EOPNOTSUPP;
 				if (downstream)
 					path = rtl_itu_path_receive_vlan(paths, gem,
 									 &input, &output);
@@ -187,6 +190,8 @@ static int rtl_fe_itu_invariant(const struct rtl_itu_paths *paths,
 					constant &= output.priority == result->output.priority;
 					pass &= output.priority == input.priority;
 				}
+				if (!constant && !pass)
+					return -EOPNOTSUPP;
 			}
 		}
 	}
@@ -286,6 +291,7 @@ struct rtl_fe_itu_search {
 	const struct rtl_evto_packet *logical;
 	const struct rtl_itu_path *selected;
 	struct rtl_evto_packet physical;
+	unsigned int work;
 };
 
 static int rtl_fe_itu_try_wire(struct rtl_fe_itu_search *search,
@@ -295,6 +301,8 @@ static int rtl_fe_itu_try_wire(struct rtl_fe_itu_search *search,
 	const struct rtl_itu_path *matched;
 	struct rtl_evto_packet roundtrip;
 
+	if (++search->work > FE_ITU_SEARCH_LIMIT)
+		return -EOPNOTSUPP;
 	matched = rtl_itu_path_receive_vlan(search->paths, path->index, wire,
 					    &roundtrip);
 	if (!matched || !rtl_fe_itu_shape(&roundtrip, search->logical))

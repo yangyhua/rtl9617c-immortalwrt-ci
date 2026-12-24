@@ -3,6 +3,7 @@
 #include <linux/errno.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 #include "pon/pon.h"
 #include "pon/pon_priv.h"
@@ -78,10 +79,13 @@ static int rtl_epon_crypto_key(const struct rtl_dq_io *io, enum rtl_pon_mode mod
 			(unsigned int)key[1] << 16 | (unsigned int)key[2] << 8);
 		for (word = 1; word < 4; word++)
 			io->write(io->context, base + word * 4, 0);
-		return 0;
+		ret = 0;
+		goto out;
 	}
-	if (!(io->read(io->context, 0x1434) & 1))
-		return -EAGAIN;
+	if (!(io->read(io->context, 0x1434) & 1)) {
+		ret = -EAGAIN;
+		goto out;
+	}
 	/* aal_epon_crypto_xg_enable_set(TX,0) also removes MACsec overhead
 	 * from payload and REPORT accounting, not just the TX LLID valid bit. */
 	rtl_epon_crypto_update(io, 0x1010, 1U << channel, 0);
@@ -96,7 +100,7 @@ static int rtl_epon_crypto_key(const struct rtl_dq_io *io, enum rtl_pon_mode mod
 
 		ret = io->indirect(io->context, access, (channel << 2) | 1);
 		if (ret)
-			return ret;
+			goto out;
 		base = (direction ? 0x1448 : 0x1588) + slot * 32;
 		for (word = 0; word < 4; word++) {
 			value = 0;
@@ -107,12 +111,15 @@ static int rtl_epon_crypto_key(const struct rtl_dq_io *io, enum rtl_pon_mode mod
 		rtl_epon_crypto_update(io, control, 0, 1U << (slot * 2));
 		ret = io->indirect(io->context, access, (channel << 2) | 3);
 		if (ret)
-			return ret;
+			goto out;
 	}
 	/* Original DAL: gate threshold100, deregistration disabled after exchange. */
 	rtl_epon_crypto_update(io, 0x204c, 0x3fffU << 16, 100U << 16);
 	rtl_epon_crypto_update(io, 0x2024, 1U << 17, 0);
-	return 0;
+	ret = 0;
+out:
+	memzero_explicit(packed, sizeof(packed));
+	return ret;
 }
 
 

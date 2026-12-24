@@ -38,6 +38,7 @@ struct rtl_fe_mcgid {
 	u16 users;
 	u16 hw_index;
 	u16 prev_index;
+	bool hw_programmed;
 };
 
 /* MCE index table slot (ni_mce_indx_table: 256 x 2 words, table id 14).

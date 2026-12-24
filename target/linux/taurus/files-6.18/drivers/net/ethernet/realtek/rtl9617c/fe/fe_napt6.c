@@ -261,6 +261,10 @@ int rtl_fe_napt6_prefix_add(struct rtl_fe *fe, u64 prefix,
 		if (!n->prefixes[i].refs ||
 		    n->prefixes[i].prefix != prefix)
 			continue;
+		if (n->prefixes[i].refs == (u16)-1) {
+			ret = -EOVERFLOW;
+			goto unlock;
+		}
 		n->prefixes[i].refs++;
 		*index = i;
 		ret = 0;
@@ -646,8 +650,8 @@ int rtl_fe_napt6_init(struct rtl_fe *fe)
 	n->fe = fe;
 	mutex_init(&n->lock);
 	snprintf(n->last, sizeof(n->last), "initialised");
-	fe->napt6 = n;
 	mutex_lock(&rtl_fe_napt6_reg_lock);
+	fe->napt6 = n;
 	rtl_fe_napt6_fe = fe;
 	mutex_unlock(&rtl_fe_napt6_reg_lock);
 	return 0;
@@ -657,14 +661,16 @@ void rtl_fe_napt6_exit(struct rtl_fe *fe)
 {
 	struct rtl_fe_napt6 *n;
 
-	if (!fe || !fe->napt6)
+	if (!fe)
 		return;
 	mutex_lock(&rtl_fe_napt6_reg_lock);
 	if (rtl_fe_napt6_fe == fe)
 		rtl_fe_napt6_fe = NULL;
-	mutex_unlock(&rtl_fe_napt6_reg_lock);
 	n = fe->napt6;
 	fe->napt6 = NULL;
+	mutex_unlock(&rtl_fe_napt6_reg_lock);
+	if (!n)
+		return;
 	mutex_destroy(&n->lock);
 	kfree(n);
 }

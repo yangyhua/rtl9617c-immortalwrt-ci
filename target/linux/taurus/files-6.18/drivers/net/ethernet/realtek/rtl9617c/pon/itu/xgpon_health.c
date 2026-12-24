@@ -115,10 +115,24 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 		}
 		goto unlock;
 	}
+	if (pon->xgpon_recover) {
+		pon->xgpon_watchdog_busy = 0;
+		goto reschedule;
+	}
 	if (pon->xgpon_rogue_pending) {
 		pon->xgpon_rogue_pending = false;
+		pon->xgpon_restore_pending = false;
 		pon->xgpon_watchdog_busy = 0;
+		pon->itu_line_epoch++;
+		pon->xgpon_omcc_ready = false;
+		pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
+		pon->xgpon_omcc_id = 0;
 		rtl_pon_dying_gasp_stop(pon);
+		rtl_pon_clear_keys(pon);
+		if (pon->itu_paths_ready)
+			rtl_pon_itu_paths_invalidate(pon, pon->mode);
+		pon->xgpon_last_state = 5;
+		rtl_pon_itu_carrier(pon);
 		netif_carrier_off(pon->omci_device);
 		msleep(1);
 		rtl_pon_update(pon->serdes_init, BIT(4), BIT(4));
@@ -132,12 +146,8 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 		rtl_pon_update(pon->mac + RTL_XGTC_4D00, BIT(0), 0);
 		rtl_pon_itu_carrier(pon);
 	}
-	if (pon->xgpon_recover) {
-		pon->xgpon_watchdog_busy = 0;
-		goto reschedule;
-	}
 	state = readl(pon->mac + RTL_XGTC_4D30) & 7;
-	if (pon->xgpon_restore_pending) {
+	if (pon->xgpon_restore_pending && !pon->xgpon_rogue_pending) {
 		if (state < 3) {
 			pon->xgpon_restore_at = 0;
 		} else if (!pon->xgpon_restore_at && state == 3) {
@@ -146,7 +156,7 @@ void rtl_pon_xgpon_health(struct work_struct *work)
 
 				if (!(word & BIT(24)))
 					continue;
-				ret = rtl_xgpon_tcont_set(&io, i, word & 0x3fff, false, true);
+				ret = rtl_xgpon_tcont_restore(&io, i, word & 0x3fff, true);
 				if (ret) {
 					dev_err(pon->dev, "XGTC T-CONT restore failed index=%u: %d\n", i, ret);
 					goto stop;

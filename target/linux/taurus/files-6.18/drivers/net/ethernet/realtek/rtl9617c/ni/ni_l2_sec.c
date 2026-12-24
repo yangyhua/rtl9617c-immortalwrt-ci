@@ -154,16 +154,21 @@ static int read_pm_counter(struct rtl9617c_ni *ni, u32 acc_reg, u32 data_base,
 			   u64 *total_bytes, u64 *red_bytes)
 {
 	u32 w[9];
+	unsigned long flags = 0;
+	bool lock_te = acc_reg == L3TE_PM_ACC;
 	int i, ret;
+
+	if (lock_te)
+		spin_lock_irqsave(&ni->te.lock, flags);
 
 	ret = ind_wait(ni, acc_reg);
 	if (ret)
-		return ret;
+		goto out;
 
 	rtl_ni_write(ni, acc_reg, IND_BUSY | (mem_id & 0xfffu));
 	ret = ind_wait(ni, acc_reg);
 	if (ret)
-		return ret;
+		goto out;
 
 	/* data_base + 0x20 = w0 (total_pkt), down to data_base + 0x00 = w8 */
 	for (i = 0; i < 9; i++)
@@ -173,22 +178,28 @@ static int read_pm_counter(struct rtl9617c_ni *ni, u32 acc_reg, u32 data_base,
 	*red_pkt = w[1];
 	*total_bytes = (u64)w[4] | ((u64)(w[5] & 0xfu) << 32);
 	*red_bytes = (u64)(w[5] >> 4) | ((u64)(w[6] & 0xffu) << 28);
-	return 0;
+	ret = 0;
+out:
+	if (lock_te)
+		spin_unlock_irqrestore(&ni->te.lock, flags);
+	return ret;
 }
 
 static int l2fe_ilpb_set_unkwn_pol(struct rtl9617c_ni *ni, u8 lspid,
 				   bool enable, u8 unkwn_idx)
 {
 	u32 d[5];
+	unsigned long flags = 0;
 	int i, ret;
 
+	spin_lock_irqsave(&ni->te.lock, flags);
 	ret = ind_wait(ni, RTL_L2FE_PP_ILPB_ACCESS);
 	if (ret)
-		return ret;
+		goto out;
 	rtl_ni_write(ni, RTL_L2FE_PP_ILPB_ACCESS, IND_BUSY | (lspid & 0x3fu));
 	ret = ind_wait(ni, RTL_L2FE_PP_ILPB_ACCESS);
 	if (ret)
-		return ret;
+		goto out;
 
 	for (i = 0; i < 5; i++)
 		d[i] = rtl_ni_read(ni, RTL_L2FE_PP_ILPB_DATA(i));
@@ -204,7 +215,10 @@ static int l2fe_ilpb_set_unkwn_pol(struct rtl9617c_ni *ni, u8 lspid,
 		rtl_ni_write(ni, RTL_L2FE_PP_ILPB_DATA(i), d[i]);
 	rtl_ni_write(ni, RTL_L2FE_PP_ILPB_ACCESS,
 		     IND_BUSY | IND_WRITE | (lspid & 0x3fu));
-	return ind_wait(ni, RTL_L2FE_PP_ILPB_ACCESS);
+	ret = ind_wait(ni, RTL_L2FE_PP_ILPB_ACCESS);
+out:
+	spin_unlock_irqrestore(&ni->te.lock, flags);
+	return ret;
 }
 
 static int l2fe_arb_non_known_map_set(struct rtl9617c_ni *ni, u8 unkwn_idx,
@@ -341,6 +355,303 @@ static int parse_fwd_type(const char *tok)
 	return -EINVAL;
 }
 
+static bool has_extra_tokens(char **p)
+{
+	char *t;
+
+	while ((t = strsep(p, " \t")) != NULL)
+		if (*t)
+			return true;
+	return false;
+}
+
+static int parse_storm_params(char *t_rate, char *t_mode, char *t_burst,
+			      bool *pps, unsigned int *rate, unsigned int *burst)
+{
+	if (!t_rate || kstrtouint(t_rate, 0, rate) || !*rate ||
+	    *rate > 0xffffu * 1000u + 999u)
+		return -EINVAL;
+	*pps = true;
+	if (t_mode) {
+		if (!strcmp(t_mode, "bps"))
+			*pps = false;
+		else if (strcmp(t_mode, "pps"))
+			return -EINVAL;
+	}
+	*burst = 0;
+	if (t_burst && (kstrtouint(t_burst, 0, burst) ||
+			*burst > 0xfffu * 256u))
+		return -EINVAL;
+	return 0;
+}
+
+static int storm_l2_set(struct rtl9617c_ni *ni, char *p, unsigned int port,
+			int ftype, int uidx, int slot)
+{
+	char *t_rate = strsep(&p, " \t");
+	char *t_mode = strsep(&p, " \t");
+	char *t_burst = strsep(&p, " \t");
+	unsigned int rate = 0, burst = 0;
+	bool pps = true;
+	int ret;
+
+	if (parse_storm_params(t_rate, t_mode, t_burst,
+			       &pps, &rate, &burst) ||
+	    has_extra_tokens(&p))
+		return -EINVAL;
+
+	ret = l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
+				 L2TE_POL_PKT_TYPE_ACC,
+				 L2TE_POL_PKT_TYPE_DATA2,
+				 L2TE_POL_PKT_TYPE_DATA1,
+				 L2TE_POL_PKT_TYPE_DATA0,
+				 (u8)slot, true, rate, pps, burst);
+	if (ret)
+		return ret;
+	ret = l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)ftype, (u8)slot);
+	if (ret)
+		return ret;
+	ret = l2fe_ilpb_set_unkwn_pol(ni, (u8)port, true, (u8)uidx);
+	if (ret)
+		return ret;
+	l2sec.l2_storm[port][ftype] = (struct l2sec_storm_cfg){
+		.enabled = true,
+		.pps = pps,
+		.rate = rate,
+		.burst = burst,
+		.pol_id = (u8)slot,
+	};
+	return 0;
+}
+
+static int storm_l2_clear(struct rtl9617c_ni *ni, char *p, unsigned int port,
+			  int ftype, int uidx, int slot)
+{
+	bool any = false;
+	int k, ret;
+
+	if (has_extra_tokens(&p))
+		return -EINVAL;
+	ret = l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)ftype, 15u);
+	if (ret)
+		return ret;
+	ret = l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
+				 L2TE_POL_PKT_TYPE_ACC,
+				 L2TE_POL_PKT_TYPE_DATA2,
+				 L2TE_POL_PKT_TYPE_DATA1,
+				 L2TE_POL_PKT_TYPE_DATA0,
+				 (u8)slot, false, 0, true, 0);
+	if (ret)
+		return ret;
+
+	l2sec.l2_storm[port][ftype].enabled = false;
+	for (k = 1; k <= 3; k++)
+		any |= l2sec.l2_storm[port][k].enabled;
+	if (!any)
+		l2fe_ilpb_set_unkwn_pol(ni, (u8)port, false, (u8)uidx);
+	return 0;
+}
+
+static int storm_cmd_l2(struct rtl9617c_ni *ni, char *p)
+{
+	char *op = strsep(&p, " \t");
+	char *t_port = strsep(&p, " \t");
+	char *t_type = strsep(&p, " \t");
+	unsigned int port;
+	int ftype, uidx, slot;
+
+	if (!op || !t_port || !t_type || kstrtouint(t_port, 0, &port))
+		return -EINVAL;
+	ftype = parse_fwd_type(t_type);
+	uidx = l2_port_to_unkwn_idx(port);
+	slot = l2_storm_slot_id(ni, port, (unsigned int)ftype);
+	if (ftype < 0 || uidx < 0 || slot < 0)
+		return -EINVAL;
+	if (!strcmp(op, "set"))
+		return storm_l2_set(ni, p, port, ftype, uidx, slot);
+	if (!strcmp(op, "clear"))
+		return storm_l2_clear(ni, p, port, ftype, uidx, slot);
+	return -EINVAL;
+}
+
+static int storm_l3_set(struct rtl9617c_ni *ni, char *p, unsigned int slot)
+{
+	char *t_rate = strsep(&p, " \t");
+	char *t_mode = strsep(&p, " \t");
+	char *t_burst = strsep(&p, " \t");
+	unsigned int rate = 0, burst = 0;
+	bool pps = true;
+	int ret;
+
+	if (parse_storm_params(t_rate, t_mode, t_burst,
+			       &pps, &rate, &burst) ||
+	    has_extra_tokens(&p))
+		return -EINVAL;
+
+	ret = l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(slot),
+				 L3TE_POL_PKT_TYPE_ACC,
+				 L3TE_POL_PKT_TYPE_DATA2,
+				 L3TE_POL_PKT_TYPE_DATA1,
+				 L3TE_POL_PKT_TYPE_DATA0,
+				 (u8)slot, true, rate, pps, burst);
+	if (!ret)
+		l2sec.l3_storm[slot] = (struct l2sec_storm_cfg){
+			.enabled = true, .pps = pps,
+			.rate = rate, .burst = burst, .pol_id = (u8)slot,
+		};
+	return ret;
+}
+
+static int storm_l3_clear(struct rtl9617c_ni *ni, char *p, unsigned int slot)
+{
+	int ret;
+
+	if (has_extra_tokens(&p))
+		return -EINVAL;
+	ret = l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(slot),
+				 L3TE_POL_PKT_TYPE_ACC,
+				 L3TE_POL_PKT_TYPE_DATA2,
+				 L3TE_POL_PKT_TYPE_DATA1,
+				 L3TE_POL_PKT_TYPE_DATA0,
+				 (u8)slot, false, 0, true, 0);
+	if (!ret)
+		l2sec.l3_storm[slot].enabled = false;
+	return ret;
+}
+
+static int storm_cmd_l3(struct rtl9617c_ni *ni, char *p)
+{
+	char *op = strsep(&p, " \t");
+	char *t_slot = strsep(&p, " \t");
+	unsigned int slot;
+
+	if (!op || !t_slot || kstrtouint(t_slot, 0, &slot) || slot >= 8)
+		return -EINVAL;
+	if (!strcmp(op, "set"))
+		return storm_l3_set(ni, p, slot);
+	if (!strcmp(op, "clear"))
+		return storm_l3_clear(ni, p, slot);
+	return -EINVAL;
+}
+
+static int storm_agr_set(struct rtl9617c_ni *ni, char *p, unsigned int grp)
+{
+	char *t_rate = strsep(&p, " \t");
+	char *t_mode = strsep(&p, " \t");
+	char *t_burst = strsep(&p, " \t");
+	unsigned int rate = 0, burst = 0;
+	bool pps = true;
+	int ret;
+
+	if (parse_storm_params(t_rate, t_mode, t_burst,
+			       &pps, &rate, &burst) ||
+	    has_extra_tokens(&p))
+		return -EINVAL;
+
+	ret = l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(grp),
+				 L2TE_POL_AGR_FLOW_ACC,
+				 L2TE_POL_AGR_FLOW_DATA2,
+				 L2TE_POL_AGR_FLOW_DATA1,
+				 L2TE_POL_AGR_FLOW_DATA0,
+				 (u8)grp, true, rate, pps, burst);
+	if (!ret)
+		l2sec.agr_storm[grp] = (struct l2sec_storm_cfg){
+			.enabled = true, .pps = pps,
+			.rate = rate, .burst = burst, .pol_id = (u8)grp,
+		};
+	return ret;
+}
+
+static int storm_agr_clear(struct rtl9617c_ni *ni, char *p, unsigned int grp)
+{
+	int ret;
+
+	if (has_extra_tokens(&p))
+		return -EINVAL;
+	ret = l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(grp),
+				 L2TE_POL_AGR_FLOW_ACC,
+				 L2TE_POL_AGR_FLOW_DATA2,
+				 L2TE_POL_AGR_FLOW_DATA1,
+				 L2TE_POL_AGR_FLOW_DATA0,
+				 (u8)grp, false, 0, true, 0);
+	if (!ret)
+		l2sec.agr_storm[grp].enabled = false;
+	return ret;
+}
+
+static int storm_cmd_agr(struct rtl9617c_ni *ni, char *p)
+{
+	char *op = strsep(&p, " \t");
+	char *t_grp = strsep(&p, " \t");
+	unsigned int grp;
+
+	if (!op || !t_grp || kstrtouint(t_grp, 0, &grp) || grp >= 8)
+		return -EINVAL;
+	if (!strcmp(op, "set"))
+		return storm_agr_set(ni, p, grp);
+	if (!strcmp(op, "clear"))
+		return storm_agr_clear(ni, p, grp);
+	return -EINVAL;
+}
+
+static void storm_reset_l2_port(struct rtl9617c_ni *ni, unsigned int port,
+				int uidx)
+{
+	unsigned int f;
+
+	for (f = 1; f <= 3; f++) {
+		int slot = l2_storm_slot_id(ni, port, f);
+
+		if (slot < 0 || !l2sec.l2_storm[port][f].enabled)
+			continue;
+		l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)f, 15u);
+		l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
+				   L2TE_POL_PKT_TYPE_ACC,
+				   L2TE_POL_PKT_TYPE_DATA2,
+				   L2TE_POL_PKT_TYPE_DATA1,
+				   L2TE_POL_PKT_TYPE_DATA0,
+				   (u8)slot, false, 0, true, 0);
+		l2sec.l2_storm[port][f].enabled = false;
+	}
+	l2fe_ilpb_set_unkwn_pol(ni, (u8)port, false, (u8)uidx);
+}
+
+static int storm_cmd_reset(struct rtl9617c_ni *ni, char *p)
+{
+	unsigned int port, i;
+	int uidx;
+
+	if (has_extra_tokens(&p))
+		return -EINVAL;
+	for (port = 0; port <= 6; port++) {
+		uidx = l2_port_to_unkwn_idx(port);
+		if (uidx < 0)
+			continue;
+		storm_reset_l2_port(ni, port, uidx);
+	}
+	for (i = 0; i < 8; i++) {
+		if (l2sec.l3_storm[i].enabled) {
+			l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(i),
+					   L3TE_POL_PKT_TYPE_ACC,
+					   L3TE_POL_PKT_TYPE_DATA2,
+					   L3TE_POL_PKT_TYPE_DATA1,
+					   L3TE_POL_PKT_TYPE_DATA0,
+					   (u8)i, false, 0, true, 0);
+			l2sec.l3_storm[i].enabled = false;
+		}
+		if (l2sec.agr_storm[i].enabled) {
+			l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(i),
+					   L2TE_POL_AGR_FLOW_ACC,
+					   L2TE_POL_AGR_FLOW_DATA2,
+					   L2TE_POL_AGR_FLOW_DATA1,
+					   L2TE_POL_AGR_FLOW_DATA0,
+					   (u8)i, false, 0, true, 0);
+			l2sec.agr_storm[i].enabled = false;
+		}
+	}
+	return 0;
+}
+
 static ssize_t storm_write(struct file *file, const char __user *ubuf,
 			   size_t count, loff_t *ppos)
 {
@@ -365,230 +676,17 @@ static ssize_t storm_write(struct file *file, const char __user *ubuf,
 	rtl_ni_rmw(ni, L2TE_GLB_CTRL, 0, L2TE_GLB_POLICER_ENA);
 	rtl_ni_rmw(ni, L2TE_PM_CTRL, L2TE_PM_CTRL_DISABLE, 0);
 
-	if (!strcmp(cmd, "l2")) {
-		char *op = strsep(&p, " \t");
-		char *t_port = strsep(&p, " \t");
-		char *t_type = strsep(&p, " \t");
-		unsigned int port, rate = 0, burst = 0;
-		bool pps = true;
-		int ftype, uidx, slot;
-
-		if (!op || !t_port || !t_type || kstrtouint(t_port, 0, &port)) {
-			ret = -EINVAL;
-			goto out;
-		}
-		ftype = parse_fwd_type(t_type);
-		uidx = l2_port_to_unkwn_idx(port);
-		slot = l2_storm_slot_id(ni, port, (unsigned int)ftype);
-		if (ftype < 0 || uidx < 0 || slot < 0) {
-			ret = -EINVAL;
-			goto out;
-		}
-		if (!strcmp(op, "set")) {
-			char *t_rate = strsep(&p, " \t");
-			char *t_mode = strsep(&p, " \t");
-			char *t_burst = strsep(&p, " \t");
-
-			if (!t_rate || kstrtouint(t_rate, 0, &rate) || rate == 0) {
-				ret = -EINVAL;
-				goto out;
-			}
-			if (t_mode && !strcmp(t_mode, "bps"))
-				pps = false;
-			if (t_burst && kstrtouint(t_burst, 0, &burst)) {
-				ret = -EINVAL;
-				goto out;
-			}
-
-			ret = l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
-						 L2TE_POL_PKT_TYPE_ACC,
-						 L2TE_POL_PKT_TYPE_DATA2,
-						 L2TE_POL_PKT_TYPE_DATA1,
-						 L2TE_POL_PKT_TYPE_DATA0,
-						 (u8)slot, true, rate, pps, burst);
-			if (!ret)
-				ret = l2fe_arb_non_known_map_set(ni, (u8)uidx,
-								 (u8)ftype, (u8)slot);
-			if (!ret)
-				ret = l2fe_ilpb_set_unkwn_pol(ni, (u8)port, true, (u8)uidx);
-			if (!ret) {
-				l2sec.l2_storm[port][ftype] = (struct l2sec_storm_cfg){
-					.enabled = true,
-					.pps = pps,
-					.rate = rate,
-					.burst = burst,
-					.pol_id = (u8)slot,
-				};
-			}
-		} else if (!strcmp(op, "clear")) {
-			ret = l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)ftype, 15u);
-			if (!ret)
-				ret = l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
-							 L2TE_POL_PKT_TYPE_ACC,
-							 L2TE_POL_PKT_TYPE_DATA2,
-							 L2TE_POL_PKT_TYPE_DATA1,
-							 L2TE_POL_PKT_TYPE_DATA0,
-							 (u8)slot, false, 0, true, 0);
-			if (!ret) {
-				bool any = false;
-				int k;
-
-				l2sec.l2_storm[port][ftype].enabled = false;
-				for (k = 1; k <= 3; k++)
-					any |= l2sec.l2_storm[port][k].enabled;
-				if (!any)
-					l2fe_ilpb_set_unkwn_pol(ni, (u8)port, false, (u8)uidx);
-			}
-		} else {
-			ret = -EINVAL;
-		}
-	} else if (!strcmp(cmd, "l3")) {
-		char *op = strsep(&p, " \t");
-		char *t_slot = strsep(&p, " \t");
-		unsigned int slot, rate = 0, burst = 0;
-		bool pps = true;
-
-		if (!op || !t_slot || kstrtouint(t_slot, 0, &slot) || slot >= 8) {
-			ret = -EINVAL;
-			goto out;
-		}
-		if (!strcmp(op, "set")) {
-			char *t_rate = strsep(&p, " \t");
-			char *t_mode = strsep(&p, " \t");
-			char *t_burst = strsep(&p, " \t");
-
-			if (!t_rate || kstrtouint(t_rate, 0, &rate) || rate == 0) {
-				ret = -EINVAL;
-				goto out;
-			}
-			if (t_mode && !strcmp(t_mode, "bps"))
-				pps = false;
-			if (t_burst && kstrtouint(t_burst, 0, &burst)) {
-				ret = -EINVAL;
-				goto out;
-			}
-
-			ret = l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(slot),
-						 L3TE_POL_PKT_TYPE_ACC,
-						 L3TE_POL_PKT_TYPE_DATA2,
-						 L3TE_POL_PKT_TYPE_DATA1,
-						 L3TE_POL_PKT_TYPE_DATA0,
-						 (u8)slot, true, rate, pps, burst);
-			if (!ret)
-				l2sec.l3_storm[slot] = (struct l2sec_storm_cfg){
-					.enabled = true, .pps = pps,
-					.rate = rate, .burst = burst, .pol_id = (u8)slot,
-				};
-		} else if (!strcmp(op, "clear")) {
-			ret = l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(slot),
-						 L3TE_POL_PKT_TYPE_ACC,
-						 L3TE_POL_PKT_TYPE_DATA2,
-						 L3TE_POL_PKT_TYPE_DATA1,
-						 L3TE_POL_PKT_TYPE_DATA0,
-						 (u8)slot, false, 0, true, 0);
-			if (!ret)
-				l2sec.l3_storm[slot].enabled = false;
-		} else {
-			ret = -EINVAL;
-		}
-	} else if (!strcmp(cmd, "agr")) {
-		char *op = strsep(&p, " \t");
-		char *t_grp = strsep(&p, " \t");
-		unsigned int grp, rate = 0, burst = 0;
-		bool pps = true;
-
-		if (!op || !t_grp || kstrtouint(t_grp, 0, &grp) || grp >= 8) {
-			ret = -EINVAL;
-			goto out;
-		}
-		if (!strcmp(op, "set")) {
-			char *t_rate = strsep(&p, " \t");
-			char *t_mode = strsep(&p, " \t");
-			char *t_burst = strsep(&p, " \t");
-
-			if (!t_rate || kstrtouint(t_rate, 0, &rate) || rate == 0) {
-				ret = -EINVAL;
-				goto out;
-			}
-			if (t_mode && !strcmp(t_mode, "bps"))
-				pps = false;
-			if (t_burst && kstrtouint(t_burst, 0, &burst)) {
-				ret = -EINVAL;
-				goto out;
-			}
-
-			ret = l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(grp),
-						 L2TE_POL_AGR_FLOW_ACC,
-						 L2TE_POL_AGR_FLOW_DATA2,
-						 L2TE_POL_AGR_FLOW_DATA1,
-						 L2TE_POL_AGR_FLOW_DATA0,
-						 (u8)grp, true, rate, pps, burst);
-			if (!ret)
-				l2sec.agr_storm[grp] = (struct l2sec_storm_cfg){
-					.enabled = true, .pps = pps,
-					.rate = rate, .burst = burst, .pol_id = (u8)grp,
-				};
-		} else if (!strcmp(op, "clear")) {
-			ret = l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(grp),
-						 L2TE_POL_AGR_FLOW_ACC,
-						 L2TE_POL_AGR_FLOW_DATA2,
-						 L2TE_POL_AGR_FLOW_DATA1,
-						 L2TE_POL_AGR_FLOW_DATA0,
-						 (u8)grp, false, 0, true, 0);
-			if (!ret)
-				l2sec.agr_storm[grp].enabled = false;
-		} else {
-			ret = -EINVAL;
-		}
-	} else if (!strcmp(cmd, "reset")) {
-		unsigned int i, port, f;
-
-		for (port = 0; port <= 6; port++) {
-			int uidx = l2_port_to_unkwn_idx(port);
-
-			if (uidx < 0)
-				continue;
-			for (f = 1; f <= 3; f++) {
-				int slot = l2_storm_slot_id(ni, port, f);
-
-				if (slot >= 0 && l2sec.l2_storm[port][f].enabled) {
-					l2fe_arb_non_known_map_set(ni, (u8)uidx, (u8)f, 15u);
-					l2te_write_policer(ni, L2TE_POL_PKT_TYPE_CFG(slot),
-							   L2TE_POL_PKT_TYPE_ACC,
-							   L2TE_POL_PKT_TYPE_DATA2,
-							   L2TE_POL_PKT_TYPE_DATA1,
-							   L2TE_POL_PKT_TYPE_DATA0,
-							   (u8)slot, false, 0, true, 0);
-					l2sec.l2_storm[port][f].enabled = false;
-				}
-			}
-			l2fe_ilpb_set_unkwn_pol(ni, (u8)port, false, (u8)uidx);
-		}
-		for (i = 0; i < 8; i++) {
-			if (l2sec.l3_storm[i].enabled) {
-				l2te_write_policer(ni, L3TE_POL_PKT_TYPE_CFG(i),
-						   L3TE_POL_PKT_TYPE_ACC,
-						   L3TE_POL_PKT_TYPE_DATA2,
-						   L3TE_POL_PKT_TYPE_DATA1,
-						   L3TE_POL_PKT_TYPE_DATA0,
-						   (u8)i, false, 0, true, 0);
-				l2sec.l3_storm[i].enabled = false;
-			}
-			if (l2sec.agr_storm[i].enabled) {
-				l2te_write_policer(ni, L2TE_POL_AGR_FLOW_CFG(i),
-						   L2TE_POL_AGR_FLOW_ACC,
-						   L2TE_POL_AGR_FLOW_DATA2,
-						   L2TE_POL_AGR_FLOW_DATA1,
-						   L2TE_POL_AGR_FLOW_DATA0,
-						   (u8)i, false, 0, true, 0);
-				l2sec.agr_storm[i].enabled = false;
-			}
-		}
-	} else {
+	if (!strcmp(cmd, "l2"))
+		ret = storm_cmd_l2(ni, p);
+	else if (!strcmp(cmd, "l3"))
+		ret = storm_cmd_l3(ni, p);
+	else if (!strcmp(cmd, "agr"))
+		ret = storm_cmd_agr(ni, p);
+	else if (!strcmp(cmd, "reset"))
+		ret = storm_cmd_reset(ni, p);
+	else
 		ret = -EINVAL;
-	}
 
-out:
 	mutex_unlock(&l2sec.lock);
 	return ret ? ret : (ssize_t)count;
 }
@@ -771,8 +869,8 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 			ret = -EPERM;
 			goto out;
 		}
-		if ((t_cos && kstrtouint(t_cos, 0, &cos)) ||
-		    (t_agr && kstrtouint(t_agr, 0, &agr))) {
+		if ((t_cos && (kstrtouint(t_cos, 0, &cos) || cos > 7)) ||
+		    (t_agr && (kstrtouint(t_agr, 0, &agr) || agr > 7))) {
 			ret = -EINVAL;
 			goto out;
 		}
@@ -787,6 +885,10 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 			/* Keep normal forwarding while applying agr_flow policer */
 			val = BIT(5) | (((agr & 7u) << 9) << 6) | ((cos & 7u) << 20);
 		} else {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (has_extra_tokens(&p)) {
 			ret = -EINVAL;
 			goto out;
 		}
@@ -810,11 +912,11 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 			ret = -EINVAL;
 			goto out;
 		}
-		if ((t_ldpid && kstrtouint(t_ldpid, 0, &ldpid)) ||
-		    (t_cos && kstrtouint(t_cos, 0, &cos)) ||
-		    (t_pol && kstrtouint(t_pol, 0, &pol)) ||
-		    (t_grp && kstrtouint(t_grp, 0, &grp)) ||
-		    (t_mrr && kstrtouint(t_mrr, 0, &mrr))) {
+		if ((t_ldpid && (kstrtouint(t_ldpid, 0, &ldpid) || ldpid > 0x3f)) ||
+		    (t_cos && (kstrtouint(t_cos, 0, &cos) || cos > 7)) ||
+		    (t_pol && (kstrtouint(t_pol, 0, &pol) || pol > 0x1ff)) ||
+		    (t_grp && (kstrtouint(t_grp, 0, &grp) || grp > 7)) ||
+		    (t_mrr && (kstrtouint(t_mrr, 0, &mrr) || mrr > 1))) {
 			ret = -EINVAL;
 			goto out;
 		}
@@ -837,6 +939,10 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 		}
 		if (mrr && val)
 			val |= BIT(1) | BIT(0);
+		if (has_extra_tokens(&p)) {
+			ret = -EINVAL;
+			goto out;
+		}
 		ret = l3_specpkt_write(ni, (u8)tbl, (u8)type, val);
 	} else if (!strcmp(cmd, "arp_filter")) {
 		char *mode = strsep(&p, " \t");
@@ -848,6 +954,10 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 			goto out;
 		}
 		if (!strcmp(mode, "off") || !strcmp(mode, "0")) {
+			if (has_extra_tokens(&p)) {
+				ret = -EINVAL;
+				goto out;
+			}
 			rtl_ni_rmw(ni, L2FE_PP_PARSER_CTRL, 0,
 				   L2FE_PP_PARSER_ARP_FILTER_DIS);
 		} else if (!strcmp(mode, "on") || !strcmp(mode, "1")) {
@@ -855,7 +965,8 @@ static ssize_t specpkt_write(struct file *file, const char __user *ubuf,
 
 			if (!t_ip || !t_msk ||
 			    !in4_pton(t_ip, -1, ip4, -1, NULL) ||
-			    !in4_pton(t_msk, -1, msk4, -1, NULL)) {
+			    !in4_pton(t_msk, -1, msk4, -1, NULL) ||
+			    has_extra_tokens(&p)) {
 				ret = -EINVAL;
 				goto out;
 			}
@@ -1124,6 +1235,217 @@ static int l2_cls_show(struct seq_file *s, void *unused)
 	return 0;
 }
 
+static int l2_cls_parse_ip_cidr(char *val, u32 *ip_out, u8 *plen_out)
+{
+	char *sl = strchr(val, '/');
+	u8 ip4[4];
+	unsigned int plen = 32;
+
+	if (sl) {
+		*sl++ = '\0';
+		if (kstrtouint(sl, 0, &plen) || plen > 32)
+			return -EINVAL;
+	}
+	if (!in4_pton(val, -1, ip4, -1, NULL))
+		return -EINVAL;
+	*ip_out = get_unaligned_be32(ip4);
+	*plen_out = (u8)(plen == 32 ? 0 : plen);
+	return 0;
+}
+
+static int l2_cls_parse_action(const char *val, u8 *action_out)
+{
+	if (!strcmp(val, "drop"))
+		*action_out = 0;
+	else if (!strcmp(val, "trap"))
+		*action_out = 1;
+	else if (!strcmp(val, "permit"))
+		*action_out = 2;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+static int l2_cls_parse_kv(struct rtl9617c_ni *ni,
+			   struct l2sec_cls_rule *r, const char *key, char *val)
+{
+	unsigned int v;
+	int ret;
+
+	if (!strcmp(key, "mac_da")) {
+		if (!mac_pton(val, r->mac_da))
+			return -EINVAL;
+		r->has_mac_da = true;
+		return 0;
+	}
+	if (!strcmp(key, "mac_sa")) {
+		if (!mac_pton(val, r->mac_sa))
+			return -EINVAL;
+		r->has_mac_sa = true;
+		return 0;
+	}
+	if (!strcmp(key, "vid")) {
+		if (kstrtouint(val, 0, &v) || v > 4095)
+			return -EINVAL;
+		r->has_vid = true;
+		r->vid = (u16)v;
+		return 0;
+	}
+	if (!strcmp(key, "ethtype")) {
+		if (kstrtouint(val, 0, &v) || v > 0xffff)
+			return -EINVAL;
+		ret = l2_ethtype_encode_alloc(ni, (u16)v, &r->ethtype_enc);
+		if (ret)
+			return ret;
+		r->has_ethtype = true;
+		r->ethtype = (u16)v;
+		return 0;
+	}
+	if (!strcmp(key, "spcl")) {
+		if (kstrtouint(val, 0, &v) || v >= 32)
+			return -EINVAL;
+		r->has_spcl = true;
+		r->spcl_code = (u8)v;
+		return 0;
+	}
+	if (!strcmp(key, "ip_sa")) {
+		u32 ip;
+		u8 plen;
+
+		if (l2_cls_parse_ip_cidr(val, &ip, &plen))
+			return -EINVAL;
+		r->has_ip_sa = true;
+		r->ip_sa = ip;
+		r->ip_sa_plen = plen;
+		return 0;
+	}
+	if (!strcmp(key, "ip_da")) {
+		u32 ip;
+		u8 plen;
+
+		if (l2_cls_parse_ip_cidr(val, &ip, &plen))
+			return -EINVAL;
+		r->has_ip_da = true;
+		r->ip_da = ip;
+		r->ip_da_plen = plen;
+		return 0;
+	}
+	if (!strcmp(key, "proto")) {
+		if (kstrtouint(val, 0, &v) || v > 255)
+			return -EINVAL;
+		r->has_proto = true;
+		r->proto = (u8)v;
+		return 0;
+	}
+	if (!strcmp(key, "dport")) {
+		if (kstrtouint(val, 0, &v) || v > 65535)
+			return -EINVAL;
+		r->has_dport = true;
+		r->dport = (u16)v;
+		return 0;
+	}
+	if (!strcmp(key, "sport")) {
+		if (kstrtouint(val, 0, &v) || v > 65535)
+			return -EINVAL;
+		r->has_sport = true;
+		r->sport = (u16)v;
+		return 0;
+	}
+	if (!strcmp(key, "action")) {
+		u8 action;
+
+		if (l2_cls_parse_action(val, &action))
+			return -EINVAL;
+		r->action = action;
+		return 0;
+	}
+	if (!strcmp(key, "cos")) {
+		if (kstrtouint(val, 0, &v) || v > 7)
+			return -EINVAL;
+		r->has_cos = true;
+		r->cos = (u8)v;
+		return 0;
+	}
+	if (!strcmp(key, "pol")) {
+		if (kstrtouint(val, 0, &v) || v >= 512)
+			return -EINVAL;
+		r->has_pol = true;
+		r->pol_id = (u16)v;
+		return 0;
+	}
+	if (!strcmp(key, "grp")) {
+		if (kstrtouint(val, 0, &v) || v >= 8)
+			return -EINVAL;
+		r->has_grp = true;
+		r->grp_id = (u8)v;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int l2_cls_cmd_add(struct rtl9617c_ni *ni, char *p)
+{
+	char *t_slot = strsep(&p, " \t");
+	char *tok;
+	unsigned int slot;
+	struct l2sec_cls_rule r;
+	int ret;
+
+	if (!t_slot || kstrtouint(t_slot, 0, &slot) || slot < 1 || slot >= 32)
+		return -EINVAL;
+	memset(&r, 0, sizeof(r));
+	r.active = true;
+	r.action = 0;
+
+	while ((tok = strsep(&p, " \t")) != NULL) {
+		char *eq;
+
+		if (!*tok)
+			continue;
+		eq = strchr(tok, '=');
+		if (!eq)
+			return -EINVAL;
+		*eq++ = '\0';
+		ret = l2_cls_parse_kv(ni, &r, tok, eq);
+		if (ret)
+			return ret;
+	}
+
+	ret = l2_cls_program_slot(ni, slot, &r);
+	if (!ret)
+		l2sec.cls_rules[slot] = r;
+	return ret;
+}
+
+static int l2_cls_cmd_del(struct rtl9617c_ni *ni, char *p)
+{
+	char *t_slot = strsep(&p, " \t");
+	unsigned int slot;
+	struct l2sec_cls_rule empty = { 0 };
+	int ret;
+
+	if (!t_slot || kstrtouint(t_slot, 0, &slot) || slot < 1 || slot >= 32)
+		return -EINVAL;
+	ret = l2_cls_program_slot(ni, slot, &empty);
+	if (!ret)
+		l2sec.cls_rules[slot].active = false;
+	return ret;
+}
+
+static int l2_cls_cmd_clear(struct rtl9617c_ni *ni)
+{
+	unsigned int i;
+	struct l2sec_cls_rule empty = { 0 };
+
+	for (i = 1; i < 32; i++) {
+		if (!l2sec.cls_rules[i].active)
+			continue;
+		l2_cls_program_slot(ni, i, &empty);
+		l2sec.cls_rules[i].active = false;
+	}
+	return 0;
+}
+
 static ssize_t l2_cls_write(struct file *file, const char __user *ubuf,
 			    size_t count, loff_t *ppos)
 {
@@ -1144,130 +1466,15 @@ static ssize_t l2_cls_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	mutex_lock(&l2sec.lock);
-	if (!strcmp(cmd, "add")) {
-		char *t_slot = strsep(&p, " \t");
-		char *tok;
-		unsigned int slot;
-		struct l2sec_cls_rule r;
-
-		if (!t_slot || kstrtouint(t_slot, 0, &slot) || slot < 1 || slot >= 32) {
-			ret = -EINVAL;
-			goto out;
-		}
-		memset(&r, 0, sizeof(r));
-		r.active = true;
-		r.action = 0;	/* default drop */
-
-		while ((tok = strsep(&p, " \t")) != NULL) {
-			char *eq = strchr(tok, '=');
-			unsigned int v;
-
-			if (!*tok || !eq)
-				continue;
-			*eq++ = '\0';
-			if (!strcmp(tok, "mac_da") && mac_pton(eq, r.mac_da)) {
-				r.has_mac_da = true;
-			} else if (!strcmp(tok, "mac_sa") && mac_pton(eq, r.mac_sa)) {
-				r.has_mac_sa = true;
-			} else if (!strcmp(tok, "vid") && !kstrtouint(eq, 0, &v) && v <= 4095) {
-				r.has_vid = true;
-				r.vid = (u16)v;
-			} else if (!strcmp(tok, "ethtype") && !kstrtouint(eq, 0, &v) && v <= 0xffff) {
-				ret = l2_ethtype_encode_alloc(ni, (u16)v, &r.ethtype_enc);
-				if (ret)
-					goto out;
-				r.has_ethtype = true;
-				r.ethtype = (u16)v;
-			} else if (!strcmp(tok, "spcl") && !kstrtouint(eq, 0, &v) && v < 32) {
-				r.has_spcl = true;
-				r.spcl_code = (u8)v;
-			} else if (!strcmp(tok, "ip_sa") || !strcmp(tok, "ip_da")) {
-				char *sl = strchr(eq, '/');
-				u8 ip4[4];
-				unsigned int plen = 32;
-
-				if (sl) {
-					*sl++ = '\0';
-					if (kstrtouint(sl, 0, &plen) || plen > 32) {
-						ret = -EINVAL;
-						goto out;
-					}
-				}
-				if (!in4_pton(eq, -1, ip4, -1, NULL)) {
-					ret = -EINVAL;
-					goto out;
-				}
-				if (!strcmp(tok, "ip_sa")) {
-					r.has_ip_sa = true;
-					r.ip_sa = get_unaligned_be32(ip4);
-					r.ip_sa_plen = (u8)(plen == 32 ? 0 : plen);
-				} else {
-					r.has_ip_da = true;
-					r.ip_da = get_unaligned_be32(ip4);
-					r.ip_da_plen = (u8)(plen == 32 ? 0 : plen);
-				}
-			} else if (!strcmp(tok, "proto") && !kstrtouint(eq, 0, &v) && v <= 255) {
-				r.has_proto = true;
-				r.proto = (u8)v;
-			} else if (!strcmp(tok, "dport") && !kstrtouint(eq, 0, &v) && v <= 65535) {
-				r.has_dport = true;
-				r.dport = (u16)v;
-			} else if (!strcmp(tok, "sport") && !kstrtouint(eq, 0, &v) && v <= 65535) {
-				r.has_sport = true;
-				r.sport = (u16)v;
-			} else if (!strcmp(tok, "action")) {
-				if (!strcmp(eq, "drop"))
-					r.action = 0;
-				else if (!strcmp(eq, "trap"))
-					r.action = 1;
-				else if (!strcmp(eq, "permit"))
-					r.action = 2;
-				else {
-					ret = -EINVAL;
-					goto out;
-				}
-			} else if (!strcmp(tok, "cos") && !kstrtouint(eq, 0, &v) && v <= 7) {
-				r.has_cos = true;
-				r.cos = (u8)v;
-			} else if (!strcmp(tok, "pol") && !kstrtouint(eq, 0, &v) && v < 512) {
-				r.has_pol = true;
-				r.pol_id = (u16)v;
-			} else if (!strcmp(tok, "grp") && !kstrtouint(eq, 0, &v) && v < 8) {
-				r.has_grp = true;
-				r.grp_id = (u8)v;
-			}
-		}
-
-		ret = l2_cls_program_slot(ni, slot, &r);
-		if (!ret)
-			l2sec.cls_rules[slot] = r;
-	} else if (!strcmp(cmd, "del")) {
-		char *t_slot = strsep(&p, " \t");
-		unsigned int slot;
-		struct l2sec_cls_rule empty = { 0 };
-
-		if (!t_slot || kstrtouint(t_slot, 0, &slot) || slot < 1 || slot >= 32) {
-			ret = -EINVAL;
-			goto out;
-		}
-		ret = l2_cls_program_slot(ni, slot, &empty);
-		if (!ret)
-			l2sec.cls_rules[slot].active = false;
-	} else if (!strcmp(cmd, "clear")) {
-		unsigned int i;
-		struct l2sec_cls_rule empty = { 0 };
-
-		for (i = 1; i < 32; i++) {
-			if (l2sec.cls_rules[i].active) {
-				l2_cls_program_slot(ni, i, &empty);
-				l2sec.cls_rules[i].active = false;
-			}
-		}
-	} else {
+	if (!strcmp(cmd, "add"))
+		ret = l2_cls_cmd_add(ni, p);
+	else if (!strcmp(cmd, "del"))
+		ret = l2_cls_cmd_del(ni, p);
+	else if (!strcmp(cmd, "clear"))
+		ret = l2_cls_cmd_clear(ni);
+	else
 		ret = -EINVAL;
-	}
 
-out:
 	mutex_unlock(&l2sec.lock);
 	return ret ? ret : (ssize_t)count;
 }
