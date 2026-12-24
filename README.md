@@ -40,7 +40,7 @@
 
 ## 内置网络增强（标准版）
 
-以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方 feed 仅补官方缺口且默认锁定 commit（EasyTier 例外，动态跟踪最新 release tag）**；极简版（dev）不含这些组件：
+以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方源码仅补官方缺口且默认锁定 commit（EasyTier 例外，动态跟踪最新 release tag）**，通过 `package/` 树或固定 pin 的 feed 接入；极简版（dev）不含这些组件：
 
 | 包 | 说明 | 来源 |
 |---|---|---|
