@@ -64,7 +64,7 @@ static netdev_tx_t rtl_data_transmit(struct sk_buff *skb, struct net_device *dev
 
 	if (!netif_carrier_ok(dev) || skb->len < ETH_HLEN ||
 	    skb->len > RTL_EPON_MAX_FRAME_BYTES) {
-		dev->stats.tx_dropped++;
+		DEV_STATS_INC(dev, tx_dropped);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
@@ -109,8 +109,8 @@ static int rtl_data_setup_tc(struct net_device *dev, enum tc_setup_type type, vo
 				break;
 			}
 			kbps = max_t(u64,
-				     div_u64(tbf->replace_params.rate.rate_bytes_ps * 8ULL,
-					     1000ULL),
+				     div_u64(tbf->replace_params.rate.rate_bytes_ps,
+					     125ULL),
 				     1ULL);
 			ret = rtl_puc_aggregate_shaper_set(pon, true, kbps,
 							   tbf->replace_params.max_size);

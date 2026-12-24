@@ -60,6 +60,7 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 				 const struct nf_hook_state *state)
 {
 	struct rtl_wifi_port *port = private;
+	struct device *ni = READ_ONCE(wifi_ni);
 	struct sk_buff *copy;
 	__be16 protocol = skb->protocol;
 	unsigned int offset = 0;
@@ -67,7 +68,7 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 
 	if (wifi_miss_test_and_clear(skb))
 		return NF_ACCEPT;
-	if (!rtl9617c_ni_wifi_enabled(wifi_ni) || skb_is_gso(skb) ||
+	if (!ni || !rtl9617c_ni_wifi_enabled(ni) || skb_is_gso(skb) ||
 	    skb->ip_summed == CHECKSUM_PARTIAL || skb_mac_header_len(skb) != ETH_HLEN ||
 	    is_multicast_ether_addr(eth_hdr(skb)->h_dest))
 		return NF_ACCEPT;
@@ -99,7 +100,7 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 
 	if (!skb_vlan_tag_present(skb)) {
 		skb_push(skb, ETH_HLEN);
-		ret = rtl9617c_ni_wifi_lookup(wifi_ni, skb, port->id);
+		ret = rtl9617c_ni_wifi_lookup(ni, skb, port->id);
 		if (!ret)
 			return NF_STOLEN;
 		skb_pull(skb, ETH_HLEN);
@@ -117,7 +118,7 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 		if (!copy)
 			return NF_ACCEPT;
 	}
-	ret = rtl9617c_ni_wifi_lookup(wifi_ni, copy, port->id);
+	ret = rtl9617c_ni_wifi_lookup(ni, copy, port->id);
 	if (ret) {
 		kfree_skb(copy);
 		return NF_ACCEPT;
@@ -177,9 +178,12 @@ static int wifi_hook(struct rtl_wifi_port *port)
 
 static int wifi_add(struct net_device *netdev)
 {
+	struct device *ni = READ_ONCE(wifi_ni);
 	struct rtl_wifi_port *port;
 	int ret;
 
+	if (!ni)
+		return -ENODEV;
 	port = wifi_port(netdev);
 	if (port)
 		return port->hooked ? 0 : wifi_hook(port);
@@ -189,7 +193,7 @@ static int wifi_add(struct net_device *netdev)
 		return -ENOMEM;
 	port->endpoint.netdev = netdev;
 	port->endpoint.receive = wifi_receive;
-	ret = rtl9617c_ni_wifi_attach(wifi_ni, &port->endpoint);
+	ret = rtl9617c_ni_wifi_attach(ni, &port->endpoint);
 	if (ret < 0) {
 		kvfree(port);
 		return ret;
@@ -205,8 +209,7 @@ static int wifi_add(struct net_device *netdev)
 	};
 	ret = wifi_hook(port);
 	if (ret) {
-		rtl9617c_ni_wifi_detach(wifi_ni, port->id);
-		rtl9617c_ni_fe_remove_port(wifi_ni, netdev);
+		rtl9617c_ni_wifi_detach(ni, port->id);
 		kvfree(port);
 		return ret;
 	}
@@ -217,16 +220,21 @@ static int wifi_add(struct net_device *netdev)
 
 static void wifi_del(struct rtl_wifi_port *port)
 {
+	struct device *ni = READ_ONCE(wifi_ni);
 	int ret;
 
 	if (port->hooked) {
 		nf_unregister_net_hook(dev_net(port->endpoint.netdev), &port->hook);
 		port->hooked = false;
+		synchronize_net();
 	}
-	ret = rtl9617c_ni_wifi_detach(wifi_ni, port->id);
-	if (ret)
-		netdev_warn(port->endpoint.netdev,
-			    "NI Wi-Fi detach reported %d, port released\n", ret);
+	if (ni) {
+		ret = rtl9617c_ni_wifi_detach(ni, port->id);
+		if (ret)
+			netdev_warn(port->endpoint.netdev,
+				    "NI Wi-Fi detach reported %d, port released\n",
+				    ret);
+	}
 	list_del(&port->list);
 	kvfree_rcu_mightsleep(port);
 }
@@ -275,17 +283,28 @@ int rtl_wifi_start(struct device *ni)
 {
 	int ret;
 
-	if (!wifi_registered) {
-		ret = register_netdevice_notifier(&wifi_notifier);
-		if (ret)
-			return ret;
-		wifi_registered = true;
-	}
 	if (ni) {
+		if (wifi_registered) {
+			unregister_netdevice_notifier(&wifi_notifier);
+			wifi_registered = false;
+		}
 		rtnl_lock();
 		WRITE_ONCE(wifi_ni, ni);
 		rtnl_unlock();
 	}
+	if (wifi_registered)
+		return 0;
+
+	ret = register_netdevice_notifier(&wifi_notifier);
+	if (ret) {
+		if (ni) {
+			rtnl_lock();
+			WRITE_ONCE(wifi_ni, NULL);
+			rtnl_unlock();
+		}
+		return ret;
+	}
+	wifi_registered = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(rtl_wifi_start);
@@ -293,23 +312,17 @@ EXPORT_SYMBOL_GPL(rtl_wifi_start);
 void rtl_wifi_stop(void)
 {
 	struct rtl_wifi_port *port, *next;
-	struct device *ni;
 
 	if (wifi_registered) {
 		unregister_netdevice_notifier(&wifi_notifier);
 		wifi_registered = false;
 	}
 	rtnl_lock();
-	ni = READ_ONCE(wifi_ni);
-	list_for_each_entry_safe(port, next, &wifi_ports, list) {
-		struct net_device *netdev = port->endpoint.netdev;
-
+	list_for_each_entry_safe(port, next, &wifi_ports, list)
 		wifi_del(port);
-		if (ni && netdev)
-			rtl9617c_ni_fe_remove_port(ni, netdev);
-	}
 	WRITE_ONCE(wifi_ni, NULL);
 	rtnl_unlock();
+	synchronize_net();
 }
 EXPORT_SYMBOL_GPL(rtl_wifi_stop);
 

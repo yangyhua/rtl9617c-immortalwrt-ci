@@ -435,7 +435,8 @@ int rtl_ni_engine_get(struct rtl9617c_ni *ni);
 void rtl_ni_engine_put(struct rtl9617c_ni *ni);
 netdev_tx_t rtl_ni_xmit_frame(struct rtl9617c_ni *ni, struct net_device *dev,
 			      struct sk_buff *skb,
-			      const struct rtl9617c_ni_frame *frame);
+			      const struct rtl9617c_ni_frame *frame,
+			      bool *sent);
 void rtl_ni_tx_restart(struct rtl9617c_ni *ni);
 void rtl_ni_notify_pon_features(struct rtl9617c_ni *ni);
 int rtl_ni_try_tx_hook(struct net_device *dev, struct sk_buff *skb,

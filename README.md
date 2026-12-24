@@ -8,14 +8,14 @@
 - **同步后自动构建**：Sync Upstream 合并推送 main 后通过 workflow_dispatch API 自动触发标准版固件构建，同时把 main 合并推送 dev 并自动 dispatch 极简版固件构建（dev 只读复用 main 已有缓存），两分支全链路无人值守
 - **自动构建发布**：构建成功直接发布以日期为版本号的 Release（YYMMDD 格式，如 `261216`）
 - **标准版（main）**：单次编译产出全部 8 个设备，集成网络增强包、猫点饭主题与家庭网络仪表盘
-- **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题，仅额外添加 tcpdump，不含 DNS 三件套 / PassWall / Usque / WireGuard 等附加组件
+- **极简版（dev）**：面向全部 8 个设备的轻量固件，同样单次编译出全部设备，只保留 LuCI（简体中文）+ Argon 主题，仅额外添加 tcpdump，不含 DNS 三件套 / PassWall2 / Usque / WireGuard 等附加组件
 - **多层编译缓存**：main 保存 toolchain / host / ccache / Go 构建 / Go 模块缓存；dev 只读复用 main 的 toolchain / host / ccache，不重复占用仓库配额（详见 CI 工作流一节）
 
 ## 版本对比
 
 | 版本 | 分支 | 支持设备 | 默认主题 | 内置网络增强 | 发布形式 |
 |---|---|---|---|---|---|
-| **标准版** | `main` | 全部 8 个设备 | 猫点饭（保留 Argon 可切换） | smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard | `Release <日期>` |
+| **标准版** | `main` | 全部 8 个设备 | 猫点饭 | smartdns / AdGuard Home / PassWall2 / Usque / EasyTier | `Release <日期>` |
 | **极简版** | `dev` | 全部 8 个设备 | Argon | 无（仅 tcpdump） | `Dev <日期>`（tag `dev-<日期>`） |
 
 ## 支持设备
@@ -40,21 +40,23 @@
 
 ## 内置网络增强（标准版）
 
-以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方 feed 仅补官方缺口且全部锁定 commit**；极简版（dev）不含这些组件：
+以下包在标准版（main）所有设备固件中默认启用，均带 LuCI 管理界面。**官方 feed 优先，第三方源码仅补官方缺口且默认锁定 commit（EasyTier 与 PassWall2 例外，动态跟踪最新 release tag 并优先使用官方预编译包）**，通过 `package/` 树或固定 pin 的 feed 接入；极简版（dev）不含这些组件：
 
 | 包 | 说明 | 来源 |
 |---|---|---|
 | **smartdns** (`luci-app-smartdns`) | 多上游 DNS 并发解析、测速优选 | 官方 packages + luci feed |
 | **AdGuard Home** (`luci-app-adguardhome`) | 全网去广告 + DNS 管理 | 官方 packages + luci feed |
-| **mosDNS** (`luci-app-mosdns`) | 可编程 DNS 分流/去广告引擎，含 geo2txt、v2ray-geoip/geosite | [sbwml/luci-app-mosdns](https://github.com/sbwml/luci-app-mosdns) v5 + [sbwml/v2ray-geodata](https://github.com/sbwml/v2ray-geodata) |
-| **PassWall** (`luci-app-passwall`) | 代理工具箱（sing-box、xray、hysteria 等核心全在官方 feed） | 官方 luci + packages feed |
+| **PassWall2** (`luci-app-passwall2`) | 代理工具箱（nftables 透明代理 + sing-box/xray/SSR/ss-rust 等核心全预装，含 LuCI 界面与中文翻译） | [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) 最新 release 官方预编译包 |
 | **Usque** (`luci-app-usque`) | 通过 MASQUE 协议连接 Cloudflare WARP，换出口 IP | [kenzok8/openwrt-usque](https://github.com/kenzok8/openwrt-usque) feed |
-| **WireGuard** (`kmod-wireguard` + `wireguard-tools` + `luci-proto-wireguard`) | 内核态 WireGuard VPN | 官方 feed |
-| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的 Argon/其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
-| **Argon 主题** (`luci-theme-argon`) | 备选 LuCI 主题（标准版保留可切换；极简版默认且唯一主题） | 官方 luci feed |
+| **EasyTier** (`easytier` + `luci-app-easytier`) | 去中心化异地组网 VPN（含核心 `easytier-core`/`easytier-cli`/`easytier-web` 与 LuCI「VPN → EasyTier」管理页） | [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) main + [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) 最新 release tag |
+| **猫点饭主题** (`luci-theme-maofan` + `luci-app-maofan` + `maofan-data` + `maofan-stun` + `nlbwmon`) | 默认且唯一 LuCI 主题，含配套家庭网络仪表盘；首次刷机自动设为默认（保留用户已选的其它主题） | [huladabang/luci-theme-maofan](https://github.com/huladabang/luci-theme-maofan) feed |
 | **tcpdump** | 命令行抓包（PON/网络调试用） | 官方 packages feed |
 
-> **mosDNS 接入方式**：按 sbwml README 官方推荐，`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）与 `v2ray-geodata` 直接克隆进 `package/` 树并锁定 commit（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突。Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。
+> **mosDNS 接入方式（保留源码接入，暂不打包）**：`luci-app-mosdns`（含 mosdns 核心 + geo2txt 三件套）仍按 sbwml README 官方方式锁定 commit 克隆进 `package/` 树（其仓库为根级/混合布局，feed 扫描器无法索引）；官方 packages feed 的同名 `mosdns`、`v2ray-geodata` 在 CI 中删除防冲突，Go 工具链使用 sbwml 维护的 `packages_lang_golang` 27.x。`v2ray-geoip`/`v2ray-geosite` 现由 PassWall2 官方预编译包提供，不再克隆 sbwml `v2ray-geodata`；标准版 `.config` 已取消 `CONFIG_PACKAGE_mosdns` / `CONFIG_PACKAGE_luci-app-mosdns`，需要时重新打开即可。
+>
+> **EasyTier 接入方式（动态跟踪，不锁定版本）**：CI 每次构建克隆 [EasyTier/luci-app-easytier](https://github.com/EasyTier/luci-app-easytier) main 到 `package/easytier`，并查询 [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) `releases/latest` 的最新 tag 覆盖 `version.mk`（其 tag 比 LuCI 仓库的 tag 更新，后者最新仅 v2.6.4）；因此 `easytier` 核心按 `ARCH=aarch64` 自动下载最新官方预编译包，`luci-app-easytier` 界面与中文翻译随 `CONFIG_LUCI_LANG_zh_Hans` 自动选中，依赖 `kmod-tun`。API 查询失败时回退到 `version.mk` 默认版本；版本未变时 OpenWrt 构建戳与既有缓存自动复用（easytier 不在包级缓存 override 名单中，也不影响静态/工具链指纹），仅在新版发布时重打包 `easytier` APK。
+>
+> **PassWall2 接入方式（动态最新 release，全量官方预编译包）**：CI 删除上游 luci feed 的 `luci-app-passwall` 与 feeds 中同名的源码包，每次构建查询 [Openwrt-Passwall/openwrt-passwall2](https://github.com/Openwrt-Passwall/openwrt-passwall2) `releases/latest`，下载 `luci-app-passwall2` / `luci-i18n-passwall2-zh-cn` 与 `packages_ipk_aarch64_generic.zip` 中的 14 个核心包，由 `.github/scripts/passwall2_prebuilt.py` 提取二进制与 `Depends`/`Conffiles`/`USERID` 元数据生成 `package/passwall2-prebuilt/*`；展开产物按 `pw2-prebuilt-aarch64_generic-<tag>` 缓存，相同 tag 零下载零重编。固件为 `CONFIG_USE_APK=y`（APK 包管理器）：以官方 IPK 为提取输入（tar.gz 易解析），最终由 OpenWrt 构建系统重新打包为 APK，二进制与同版本官方 APK 完全一致（避免解析 APK 的 ADB 二进制格式），覆盖 sing-box / xray-core / shadowsocks-rust / SSR / geoip / geosite / chinadns-ng / geoview 等，彻底跳过数小时源码编译。旧 `/etc/config/passwall` 配置不会自动迁移到 `/etc/config/passwall2`。
 
 ## 固件下载
 
@@ -79,7 +81,7 @@
 - `sha256sums` — SHA256 校验文件
 - `config-dev-all-devices.config` — 极简版编译配置（8 设备）
 
-> **极简版定位**：只保留能上网、能抓包的最小 LuCI 环境（LuCI 简体中文 + Argon 主题 + `tcpdump`），不含 smartdns / AdGuard Home / mosDNS / PassWall / Usque / WireGuard 与猫点饭主题/仪表盘，也不含 Go 组件；适合偏好轻量稳定、只想当纯路由/抓包调试使用，或需要自行按需装包的用户。
+> **极简版定位**：只保留能上网、能抓包的最小 LuCI 环境（LuCI 简体中文 + Argon 主题 + `tcpdump`），不含 smartdns / AdGuard Home / mosDNS / PassWall2 / Usque / WireGuard 与猫点饭主题/仪表盘，也不含 Go 组件；适合偏好轻量稳定、只想当纯路由/抓包调试使用，或需要自行按需装包的用户。
 
 登录地址：`192.168.1.1` / `immortalwrt.lan`，用户 `root`，无密码。
 
@@ -235,7 +237,7 @@ ip link show br-iptv              # 光纤在位 + 机顶盒接上后变为 stat
 
 `dev` 分支产出 **极简版固件**：面向全部 8 个设备的轻量发布，与 main 标准版的差异：
 
-- **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题，仅额外添加 `tcpdump`；不含 PassWall / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
+- **全部 8 个设备**（与标准版同样的多设备单次编译），包集精简：LuCI（简体中文）+ Argon 主题，仅额外添加 `tcpdump`；不含 PassWall2 / mosDNS / AdGuard Home / smartdns / Usque / WireGuard，也不含猫点饭主题与家庭网络仪表盘（极简版无 Go 组件，构建更快、体积更小）
 - 源码树与 main 保持同步（每日 03:00 的 `Sync Upstream` 在 main 合完上游后自动把 main 合并进 dev；也可在 dev 分支手动触发 `Sync Upstream` 立即合并 main）；`feeds.conf.default` 仅使用上游基线 feed（`;main` 实时跟踪上游修复，无自定义 feed）
 - 缓存不单独保存：构建时只读复用 main 的 `ccache`（最新滚动快照）/ `toolchain` / `host` 缓存（`actions/cache/restore@v5`），不占用额外仓库配额
 - 每日 03:00 上游同步合入 main 并推送后，同步推送 dev 并直接 dispatch 触发 dev 构建（`commit_note=sync-upstream`，与 main 构建并行，dev 只读复用 main 已有缓存）；dev 推送即构建（与 main 一致），也支持 `v*` tag 与手动触发，Actions 页 Run workflow 时可传 `commit_note` 标注任务名；默认发布 `Dev <日期>` 极简版 Release，也可选 `upload_release=false` 仅验证

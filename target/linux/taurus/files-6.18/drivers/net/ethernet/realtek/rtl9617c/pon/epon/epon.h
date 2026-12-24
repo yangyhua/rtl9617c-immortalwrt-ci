@@ -144,6 +144,7 @@ unsigned int rtl_crypto_read(void *context, unsigned int reg);
 void rtl_crypto_write(void *context, unsigned int reg, unsigned int value);
 int rtl_crypto_indirect(void *context, unsigned int reg, unsigned int value);
 void rtl_epon_crypto_profile(const struct rtl_dq_io *io, enum rtl_pon_mode mode);
+int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon, unsigned int mac);
 u32 rtl_mpcp_holdover(struct rtl9617c_pon *pon, u32 registered);
 void rtl_mpcp_holdover_work(struct work_struct *work);
 void rtl_mpcp_refresh(struct rtl9617c_pon *pon);

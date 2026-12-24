@@ -179,6 +179,21 @@ static inline int rtl_xgpon_tcont_set(const struct rtl_dq_io *io,
 	return io->indirect(io->context, 0x4838, 0xc0000000U | index);
 }
 
+static inline int rtl_xgpon_tcont_restore(const struct rtl_dq_io *io,
+					 unsigned int index, unsigned int alloc_id,
+					 int omci)
+{
+	unsigned int word;
+	int ret = io->indirect(io->context, 0x4838, 0x80000000U | index);
+
+	if (ret)
+		return ret;
+	word = (io->read(io->context, 0x483c) & ~0x01003fffU) |
+	       (alloc_id & 0x3fffU) | (omci ? 1U << 24 : 0);
+	io->write(io->context, 0x483c, word);
+	return io->indirect(io->context, 0x4838, 0xc0000000U | index);
+}
+
 /* Stock OMCI deletion leaves a PLOAM-enabled allocation under line control. */
 static inline int rtl_xgpon_tcont_release(const struct rtl_dq_io *io, unsigned int index)
 {

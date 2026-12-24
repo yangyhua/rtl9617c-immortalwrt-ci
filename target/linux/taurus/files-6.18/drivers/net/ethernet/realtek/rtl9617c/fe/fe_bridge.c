@@ -528,9 +528,7 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 			return -ENOENT;
 		if (fe->itu_netdev && data.output->netdev == fe->itu_netdev)
 			return -EOPNOTSUPP;
-		if ((in->tags != out->tags ||
-		     memcmp(in->tag, out->tag, sizeof(in->tag))) &&
-		    !rtl_fe_bridge_mcast_egress_uniform(brdev, in_port,
+		if (!rtl_fe_bridge_mcast_egress_uniform(brdev, in_port,
 							out_port))
 			return -EOPNOTSUPP;
 		data.action.mcast = true;
@@ -759,6 +757,9 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 
 			if (snap_cnt >= snap_cap)
 				break;
+			if (flow->deleting || flow->input->retired ||
+			    flow->output->retired)
+				continue;
 			s = &snaps[snap_cnt++];
 			s->cookie = flow->cookie;
 			s->gen = flow->gen;
@@ -792,14 +793,10 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 		for (i = 0; i < snap_cnt; i++) {
 			if (!snaps[i].expire)
 				continue;
-			list_for_each_entry_safe(flow, next, &fe->bridge_flows,
-						 bridge_list) {
-				if (flow->cookie == snaps[i].cookie &&
-				    flow->gen == snaps[i].gen) {
-					rtl_fe_delete(fe, flow);
-					break;
-				}
-			}
+			flow = rtl_fe_flow_find(fe, snaps[i].cookie);
+			if (flow && flow->gen == snaps[i].gen &&
+			    flow->learned)
+				rtl_fe_delete(fe, flow);
 		}
 	}
 	while (budget--) {

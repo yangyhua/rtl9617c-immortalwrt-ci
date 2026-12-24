@@ -8,7 +8,7 @@ Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
 
 --- a/drivers/net/phy/Kconfig
 +++ b/drivers/net/phy/Kconfig
-@@ -542,6 +542,13 @@ config XILINX_GMII2RGMII
+@@ -542,6 +542,14 @@ config XILINX_GMII2RGMII
  	help
  	  This driver support xilinx GMII to RGMII IP core it provides
  	  the Reduced Gigabit Media Independent Interface(RGMII) between
@@ -16,6 +16,7 @@ Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
  
 +config RTL9617C_GPHY_PHY
 +	tristate "Realtek RTL9617C internal quad Gigabit PHY"
++	depends on HAS_IOMEM && OF && SOC_REALTEK_TAURUS
 +	help
 +	  Support for the integrated quad Gigabit Ethernet PHY (0x001ccac4)
 +	  in Realtek RTL9617C/Taurus SoCs with chip-revision firmware patches
@@ -24,7 +25,7 @@ Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
  endif # PHYLIB
 --- a/drivers/net/phy/Makefile
 +++ b/drivers/net/phy/Makefile
-@@ -105,6 +105,7 @@ obj-$(CONFIG_NXP_TJA11XX_PHY)	+= nxp-tja11xx.o
+@@ -105,5 +105,6 @@ obj-$(CONFIG_NXP_TJA11XX_PHY)	+= nxp-tja11xx.o
  obj-y				+= qcom/
  obj-$(CONFIG_QSEMI_PHY)		+= qsemi.o
 +obj-$(CONFIG_RTL9617C_GPHY_PHY)	+= rtl9617c_gphy.o

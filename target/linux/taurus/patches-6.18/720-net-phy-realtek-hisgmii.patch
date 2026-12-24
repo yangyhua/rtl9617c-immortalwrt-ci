@@ -40,7 +40,7 @@ diff --git a/drivers/net/phy/realtek/realtek.h b/drivers/net/phy/realtek/realtek
 index c59089a..59a1783 100644
 --- a/drivers/net/phy/realtek/realtek.h
 +++ b/drivers/net/phy/realtek/realtek.h
-@@ -17,6 +17,44 @@ struct rtl826x_priv {
+@@ -17,6 +17,46 @@ struct rtl826x_priv {
  	unsigned int sds_retries;
  };
  
@@ -75,6 +75,8 @@ index c59089a..59a1783 100644
 +int rtl8221b_hisgmii_probe(struct phy_device *phydev);
 +int rtl8221b_hisgmii_config_init(struct phy_device *phydev);
 +int rtl8221b_hisgmii_get_features(struct phy_device *phydev);
++int rtl8221b_hisgmii_get_rate_matching(struct phy_device *phydev,
++				       phy_interface_t iface);
 +int rtl8221b_hisgmii_read_status(struct phy_device *phydev);
 +int rtl8221b_led_brightness_set(struct phy_device *phydev, u8 index,
 +				enum led_brightness value);
@@ -232,7 +234,7 @@ index c461ccc..c5c718b 100644
 +	bool active_low = false;
 +	u32 mode;
 +
-+	if (index >= RTL8211x_LED_COUNT)
++	if (index < 0 || index >= RTL8211x_LED_COUNT)
 +		return -EINVAL;
 +
 +	for_each_set_bit(mode, &modes, __PHY_LED_MODES_NUM) {
@@ -267,7 +269,7 @@ index c461ccc..c5c718b 100644
  {
  	int ret = genphy_c45_pma_resume(phydev);
  
-@@ -3812,6 +3865,28 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
+@@ -3812,6 +3865,29 @@ static int rtl826x_set_tunable(struct phy_device *phydev,
  }
  
  static struct phy_driver realtek_drvs[] = {
@@ -277,6 +279,7 @@ index c461ccc..c5c718b 100644
 +		.name		= "RTL8221B HiSGMII 2.5Gbps PHY",
 +		.probe		= rtl8221b_hisgmii_probe,
 +		.get_features	= rtl8221b_hisgmii_get_features,
++		.get_rate_matching = rtl8221b_hisgmii_get_rate_matching,
 +		.config_init	= rtl8221b_hisgmii_config_init,
 +		.config_aneg	= rtl822x_c45_config_aneg,
 +		.read_status	= rtl8221b_hisgmii_read_status,
@@ -296,7 +299,7 @@ index c461ccc..c5c718b 100644
  	{
  		PHY_ID_MATCH_EXACT(0x00008201),
  		.name		= "RTL8201CP Ethernet",
-@@ -4007,8 +4078,8 @@ static struct phy_driver realtek_drvs[] = {
+@@ -4007,8 +4079,8 @@ static struct phy_driver realtek_drvs[] = {
  		.read_mmd	= rtl822xb_read_mmd,
  		.write_mmd	= rtl822xb_write_mmd,
  		.led_brightness_set = rtl822xb_led_brightness_set,
@@ -307,7 +310,7 @@ index c461ccc..c5c718b 100644
  		.led_hw_control_set = rtl822xb_led_hw_control_set,
  	}, {
  		.match_phy_device = rtl8221b_vm_cg_match_phy_device,
-@@ -4031,8 +4102,8 @@ static struct phy_driver realtek_drvs[] = {
+@@ -4031,8 +4103,8 @@ static struct phy_driver realtek_drvs[] = {
  		.read_mmd	= rtl822xb_read_mmd,
  		.write_mmd	= rtl822xb_write_mmd,
  		.led_brightness_set = rtl822xb_led_brightness_set,

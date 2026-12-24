@@ -53,6 +53,9 @@ int rtl_pon_stop_locked(struct rtl9617c_pon *pon)
 		else
 			rtl_pon_xgpon_stop_locked(pon);
 	}
+	mutex_lock(&pon->lock);
+	rtl_pon_clear_keys(pon);
+	mutex_unlock(&pon->lock);
 	return ret;
 }
 
@@ -311,10 +314,10 @@ static ssize_t traffic_show(struct device *dev, struct device_attribute *attr, c
 		struct net_device *port = rcu_dereference(pon->oam_devices[i]);
 
 		if (port) {
-			received += port->stats.rx_packets;
-			transmitted += port->stats.tx_packets;
-			receive_drops += port->stats.rx_dropped;
-			transmit_drops += port->stats.tx_dropped;
+			received += DEV_STATS_READ(port, rx_packets);
+			transmitted += DEV_STATS_READ(port, tx_packets);
+			receive_drops += DEV_STATS_READ(port, rx_dropped);
+			transmit_drops += DEV_STATS_READ(port, tx_dropped);
 		}
 	}
 	rcu_read_unlock();

@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/ethtool.h>
 #include <linux/io.h>
+#include <linux/irqflags.h>
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mfd/syscon.h>
@@ -25,6 +26,8 @@
 #define NI_PTP_PORTS			7
 #define NI_PTP_DEFAULT_PERIOD		0x80000000U /* 8.0 ns @ 125 MHz */
 #define NI_PTP_NS_MASK			0x3fffffffU
+#define NI_PTP_SETTIME_MARGIN_NS	250000U
+#define NI_PTP_BASE_OFF			0xe000U
 #define NI_PTP_TX_TIMEOUT		msecs_to_jiffies(50)
 
 struct rtl_ni_ptp_state {
@@ -36,6 +39,7 @@ struct rtl_ni_ptp_state {
 	spinlock_t tx_lock;
 	struct delayed_work tx_work;
 	struct sk_buff *tx_skb[NI_PTP_PORTS];
+	bool tx_busy[NI_PTP_PORTS];
 	unsigned long tx_stamp_jiffies[NI_PTP_PORTS];
 	bool tx_enable[NI_PTP_PORTS];
 	struct kernel_hwtstamp_config cfg[NI_PTP_PORTS];
@@ -80,6 +84,7 @@ static int rtl_ptp_settime64_locked(const struct timespec64 *ts)
 	void __iomem *base = ptp_st.ptp_base;
 	struct timespec64 target = *ts;
 	u32 cur_ns, match_ns, cfg3;
+	unsigned long flags;
 	int retries = 1000;
 	u64 sec;
 
@@ -90,9 +95,10 @@ static int rtl_ptp_settime64_locked(const struct timespec64 *ts)
 	writel(readl(base + RTL_PTP_PPS_CFG_0) | RTL_PTP_PPS_CFG_0_PTP_EN,
 	       base + RTL_PTP_PPS_CFG_0);
 
+	local_irq_save(flags);
 	cur_ns = readl(base + RTL_PTP_TIMER) & NI_PTP_NS_MASK;
-	match_ns = (cur_ns + 25000U) % NSEC_PER_SEC;
-	timespec64_add_ns(&target, 25000ULL);
+	match_ns = (cur_ns + NI_PTP_SETTIME_MARGIN_NS) % NSEC_PER_SEC;
+	timespec64_add_ns(&target, NI_PTP_SETTIME_MARGIN_NS);
 	sec = (u64)target.tv_sec;
 
 	writel(lower_32_bits(sec), base + RTL_PTP_TIMER_SEC_LOADL);
@@ -102,10 +108,18 @@ static int rtl_ptp_settime64_locked(const struct timespec64 *ts)
 	writel(match_ns & NI_PTP_NS_MASK, base + RTL_PTP_TIMER_CFG_2);
 	cfg3 = readl(base + RTL_PTP_TIMER_CFG_3) | RTL_PTP_TIMER_MATCH_LOAD;
 	writel(cfg3, base + RTL_PTP_TIMER_CFG_3);
+	local_irq_restore(flags);
 
 	while ((readl(base + RTL_PTP_TIMER_CFG_3) & RTL_PTP_TIMER_MATCH_LOAD) &&
 	       --retries)
 		udelay(2);
+
+	if (readl(base + RTL_PTP_TIMER_CFG_3) & RTL_PTP_TIMER_MATCH_LOAD) {
+		cfg3 = readl(base + RTL_PTP_TIMER_CFG_3) &
+		       ~RTL_PTP_TIMER_MATCH_LOAD;
+		writel(cfg3, base + RTL_PTP_TIMER_CFG_3);
+		return -ETIMEDOUT;
+	}
 
 	return 0;
 }
@@ -160,57 +174,64 @@ static int rtl_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 	return ret;
 }
 
+static bool rtl_ptp_tx_poll_port(struct rtl9617c_ni *ni, int p)
+{
+	struct sk_buff *skb = NULL;
+	struct skb_shared_hwtstamps ts;
+	bool ready = false, expired = false, pending = false;
+	unsigned long flags;
+	u32 intr, ns = 0, sec0 = 0, sec1 = 0;
+
+	spin_lock_irqsave(&ptp_st.tx_lock, flags);
+	if (!ptp_st.tx_skb[p]) {
+		spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
+		return false;
+	}
+	intr = rtl_ni_read(ni, RTL_NI_PTP_INTR);
+	if (intr & BIT(p)) {
+		skb = ptp_st.tx_skb[p];
+		ptp_st.tx_skb[p] = NULL;
+		ns = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_NS(p));
+		sec0 = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_SEC0(p));
+		sec1 = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_SEC1(p)) & 0xffffU;
+		rtl_ni_write(ni, RTL_NI_PTP_INTR, BIT(p));
+		ready = true;
+	} else if (time_after(jiffies, ptp_st.tx_stamp_jiffies[p] +
+					      NI_PTP_TX_TIMEOUT)) {
+		skb = ptp_st.tx_skb[p];
+		ptp_st.tx_skb[p] = NULL;
+		rtl_ni_write(ni, RTL_NI_PTP_INTR, BIT(p));
+		expired = true;
+	} else {
+		pending = true;
+	}
+	spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
+
+	if (ready && skb) {
+		u64 sec = ((u64)sec1 << 32) | sec0;
+
+		memset(&ts, 0, sizeof(ts));
+		ts.hwtstamp = ns_to_ktime(sec * NSEC_PER_SEC + ns);
+		skb_tstamp_tx(skb, &ts);
+		consume_skb(skb);
+	} else if (expired && skb) {
+		consume_skb(skb);
+	}
+	return pending;
+}
+
 static void rtl_ptp_tx_work(struct work_struct *work)
 {
 	struct rtl9617c_ni *ni = ptp_st.ni;
-	unsigned long flags;
 	bool pending = false;
-	u32 intr;
 	int p;
 
 	if (!ni)
 		return;
 
-	intr = rtl_ni_read(ni, RTL_NI_PTP_INTR);
-
 	for (p = 0; p < NI_PTP_PORTS; p++) {
-		struct sk_buff *skb = NULL;
-		struct skb_shared_hwtstamps ts;
-		bool ready = false, expired = false;
-
-		spin_lock_irqsave(&ptp_st.tx_lock, flags);
-		if (ptp_st.tx_skb[p]) {
-			if (intr & BIT(p)) {
-				skb = ptp_st.tx_skb[p];
-				ptp_st.tx_skb[p] = NULL;
-				ready = true;
-			} else if (time_after(jiffies,
-					      ptp_st.tx_stamp_jiffies[p] +
-					      NI_PTP_TX_TIMEOUT)) {
-				skb = ptp_st.tx_skb[p];
-				ptp_st.tx_skb[p] = NULL;
-				expired = true;
-			} else {
-				pending = true;
-			}
-		}
-		spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
-
-		if (ready && skb) {
-			u32 ns = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_NS(p));
-			u32 sec0 = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_SEC0(p));
-			u32 sec1 = rtl_ni_read(ni, RTL_NI_PTP_TX_TS_SEC1(p)) &
-				   0xffffU;
-			u64 sec = ((u64)sec1 << 32) | sec0;
-
-			rtl_ni_write(ni, RTL_NI_PTP_INTR, BIT(p));
-			memset(&ts, 0, sizeof(ts));
-			ts.hwtstamp = ns_to_ktime(sec * NSEC_PER_SEC + ns);
-			skb_tstamp_tx(skb, &ts);
-			consume_skb(skb);
-		} else if (expired && skb) {
-			consume_skb(skb);
-		}
+		if (rtl_ptp_tx_poll_port(ni, p))
+			pending = true;
 	}
 
 	if (pending && smp_load_acquire(&ptp_st.initialized))
@@ -249,9 +270,9 @@ void rtl_ni_ptp_init_dev(struct rtl9617c_ni *ni, struct device *dev)
 			       glb + RTL_GLOBAL_PON_CNTL_OFF);
 	}
 
-	ptp_st.ptp_base = devm_ioremap(dev, RTL_PTP_BASE_PHYS, 0x100);
-	if (!ptp_st.ptp_base)
+	if (!ni->base)
 		goto out;
+	ptp_st.ptp_base = ni->base + NI_PTP_BASE_OFF;
 
 	writel(NI_PTP_DEFAULT_PERIOD, ptp_st.ptp_base + RTL_PTP_TIMER_CFG_0);
 	writel(readl(ptp_st.ptp_base + RTL_PTP_PPS_CFG_0) |
@@ -302,6 +323,7 @@ void rtl_ni_ptp_cleanup(void)
 	for (p = 0; p < NI_PTP_PORTS; p++) {
 		stale[p] = ptp_st.tx_skb[p];
 		ptp_st.tx_skb[p] = NULL;
+		ptp_st.tx_busy[p] = false;
 	}
 	spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
 
@@ -328,18 +350,12 @@ int rtl_ni_ptp_get_ts_info(struct net_device *dev,
 			   struct kernel_ethtool_ts_info *info)
 {
 	info->so_timestamping = SOF_TIMESTAMPING_TX_SOFTWARE |
-				SOF_TIMESTAMPING_RX_HARDWARE |
 				SOF_TIMESTAMPING_TX_HARDWARE |
 				SOF_TIMESTAMPING_RAW_HARDWARE;
 	info->phc_index = ptp_st.ptp_clock ?
 			  ptp_clock_index(ptp_st.ptp_clock) : -1;
 	info->tx_types = BIT(HWTSTAMP_TX_OFF) | BIT(HWTSTAMP_TX_ON);
-	info->rx_filters = BIT(HWTSTAMP_FILTER_NONE) |
-			   BIT(HWTSTAMP_FILTER_PTP_V1_L4_EVENT) |
-			   BIT(HWTSTAMP_FILTER_PTP_V2_L4_EVENT) |
-			   BIT(HWTSTAMP_FILTER_PTP_V2_L2_EVENT) |
-			   BIT(HWTSTAMP_FILTER_PTP_V2_EVENT) |
-			   BIT(HWTSTAMP_FILTER_ALL);
+	info->rx_filters = BIT(HWTSTAMP_FILTER_NONE);
 
 	return 0;
 }
@@ -361,16 +377,18 @@ int rtl_ni_ptp_hwtstamp_set(struct net_device *dev,
 			    struct netlink_ext_ack *extack)
 {
 	struct rtl9617c_ni_port *port = netdev_priv(dev);
+	unsigned long flags;
+	bool tx_enable;
 
 	if (port->id >= NI_PTP_PORTS)
 		return -EINVAL;
 
 	switch (cfg->tx_type) {
 	case HWTSTAMP_TX_OFF:
-		ptp_st.tx_enable[port->id] = false;
+		tx_enable = false;
 		break;
 	case HWTSTAMP_TX_ON:
-		ptp_st.tx_enable[port->id] = true;
+		tx_enable = true;
 		break;
 	default:
 		return -ERANGE;
@@ -378,24 +396,14 @@ int rtl_ni_ptp_hwtstamp_set(struct net_device *dev,
 
 	switch (cfg->rx_filter) {
 	case HWTSTAMP_FILTER_NONE:
-	case HWTSTAMP_FILTER_ALL:
-	case HWTSTAMP_FILTER_PTP_V1_L4_EVENT:
-	case HWTSTAMP_FILTER_PTP_V1_L4_SYNC:
-	case HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ:
-	case HWTSTAMP_FILTER_PTP_V2_L4_EVENT:
-	case HWTSTAMP_FILTER_PTP_V2_L4_SYNC:
-	case HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ:
-	case HWTSTAMP_FILTER_PTP_V2_L2_EVENT:
-	case HWTSTAMP_FILTER_PTP_V2_L2_SYNC:
-	case HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ:
-	case HWTSTAMP_FILTER_PTP_V2_EVENT:
-	case HWTSTAMP_FILTER_PTP_V2_SYNC:
-	case HWTSTAMP_FILTER_PTP_V2_DELAY_REQ:
 		break;
 	default:
 		return -ERANGE;
 	}
 
+	spin_lock_irqsave(&ptp_st.tx_lock, flags);
+	ptp_st.tx_enable[port->id] = tx_enable;
+	spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
 	ptp_st.cfg[port->id] = *cfg;
 	return 0;
 }
@@ -404,11 +412,10 @@ struct sk_buff *rtl_ni_ptp_tx_prepare(struct rtl9617c_ni_port *port,
 				      struct sk_buff *skb)
 {
 	struct sk_buff *clone;
+	unsigned long flags;
+	bool ok;
 
 	if (!port || !skb || port->id >= NI_PTP_PORTS)
-		return NULL;
-	if (!smp_load_acquire(&ptp_st.initialized) ||
-	    !ptp_st.ptp_clock || !ptp_st.tx_enable[port->id])
 		return NULL;
 	if (!(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP))
 		return NULL;
@@ -417,38 +424,67 @@ struct sk_buff *rtl_ni_ptp_tx_prepare(struct rtl9617c_ni_port *port,
 	if (!clone)
 		return NULL;
 
+	spin_lock_irqsave(&ptp_st.tx_lock, flags);
+	ok = smp_load_acquire(&ptp_st.initialized) && ptp_st.ptp_clock &&
+	     ptp_st.tx_enable[port->id] && !ptp_st.tx_busy[port->id] &&
+	     !ptp_st.tx_skb[port->id];
+	if (ok) {
+		ptp_st.tx_busy[port->id] = true;
+		rtl_ni_write(port->ni, RTL_NI_PTP_INTR, BIT(port->id));
+	}
+	spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
+
+	if (!ok) {
+		dev_consume_skb_any(clone);
+		return NULL;
+	}
+
 	skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
 	return clone;
+}
+
+void rtl_ni_ptp_tx_cancel(struct rtl9617c_ni_port *port,
+			  struct sk_buff *ts_skb)
+{
+	unsigned long flags;
+
+	if (ts_skb)
+		skb_shinfo(ts_skb)->tx_flags &= ~SKBTX_IN_PROGRESS;
+	if (port && port->id < NI_PTP_PORTS) {
+		spin_lock_irqsave(&ptp_st.tx_lock, flags);
+		ptp_st.tx_busy[port->id] = false;
+		spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
+	}
+	if (ts_skb)
+		dev_kfree_skb_any(ts_skb);
 }
 
 void rtl_ni_ptp_tx_commit(struct rtl9617c_ni_port *port,
 			  struct sk_buff *ts_skb)
 {
-	struct sk_buff *old = NULL;
 	unsigned long flags;
-	bool active;
+	bool stored = false;
 
 	if (!port || !ts_skb || port->id >= NI_PTP_PORTS) {
-		dev_kfree_skb_any(ts_skb);
+		if (ts_skb)
+			dev_kfree_skb_any(ts_skb);
 		return;
 	}
 
 	spin_lock_irqsave(&ptp_st.tx_lock, flags);
-	active = smp_load_acquire(&ptp_st.initialized);
-	if (active) {
-		old = ptp_st.tx_skb[port->id];
+	if (smp_load_acquire(&ptp_st.initialized) &&
+	    ptp_st.tx_busy[port->id] && !ptp_st.tx_skb[port->id]) {
 		ptp_st.tx_skb[port->id] = ts_skb;
 		ptp_st.tx_stamp_jiffies[port->id] = jiffies;
+		ptp_st.tx_busy[port->id] = false;
+		stored = true;
 	}
 	spin_unlock_irqrestore(&ptp_st.tx_lock, flags);
 
-	if (!active) {
-		dev_kfree_skb_any(ts_skb);
+	if (!stored) {
+		rtl_ni_ptp_tx_cancel(port, ts_skb);
 		return;
 	}
-
-	if (old)
-		dev_consume_skb_any(old);
 
 	schedule_delayed_work(&ptp_st.tx_work, 1);
 }

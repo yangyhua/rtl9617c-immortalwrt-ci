@@ -523,6 +523,8 @@ struct rtl_te_flow {
 	spinlock_t dos_l2_lock;
 	DECLARE_BITMAP(flow_slots, L3TE_POL_FLOW_SLOTS);
 	DECLARE_BITMAP(group_slots, L3TE_POL_GRP_SLOTS);
+	DECLARE_BITMAP(te_flow_live_slots, L3TE_POL_FLOW_SLOTS);
+	DECLARE_BITMAP(te_group_live_slots, L3TE_POL_GRP_SLOTS);
 	struct dentry *debugfs;
 	bool dos_enabled;
 	/* Cached NE 0x9004 bit25 state: false until the 64 slot group table has

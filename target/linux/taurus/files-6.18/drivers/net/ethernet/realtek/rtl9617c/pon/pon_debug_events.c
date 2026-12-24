@@ -14,6 +14,7 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include "pon/pon.h"
@@ -111,16 +112,25 @@ bool pon_event_last(unsigned int code, struct pon_event *out)
 static int pon_events_show(struct seq_file *m, void *unused)
 {
 	unsigned long flags;
-	unsigned int i, index;
-	u64 seq;
+	unsigned int i, index, count;
+	struct pon_event *events;
 	struct pon_event ev;
+	u64 seq;
 
-	seq_printf(m, "ring=%u order=newest-first t_ms=monotonic\n", PON_EVENT_COUNT);
+	events = kmalloc_array(PON_EVENT_COUNT, sizeof(*events), GFP_KERNEL);
+	if (!events)
+		return -ENOMEM;
 	spin_lock_irqsave(&pon_events.lock, flags);
+	count = pon_events.count;
 	seq = pon_events.seq;
-	for (i = 0; i < pon_events.count; i++) {
+	for (i = 0; i < count; i++) {
 		index = (pon_events.head + PON_EVENT_COUNT - 1 - i) % PON_EVENT_COUNT;
-		ev = pon_events.ring[index];
+		events[i] = pon_events.ring[index];
+	}
+	spin_unlock_irqrestore(&pon_events.lock, flags);
+	seq_printf(m, "ring=%u order=newest-first t_ms=monotonic\n", PON_EVENT_COUNT);
+	for (i = 0; i < count; i++) {
+		ev = events[i];
 		seq--;
 		seq_printf(m, "seq=%08llu t_ms=%10llu mode=%-6s ph=%u ev=%-14s a=%08x b=%08x c=%08x\n",
 			   seq, div_u64(ev.ns, NSEC_PER_MSEC),
@@ -129,7 +139,7 @@ static int pon_events_show(struct seq_file *m, void *unused)
 			   ev.mode == RTL_PON_XGPON ? "xgpon" : "xgspon",
 			   ev.phase, pon_event_name(ev.code), ev.a, ev.b, ev.c);
 	}
-	spin_unlock_irqrestore(&pon_events.lock, flags);
+	kfree(events);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pon_events);
