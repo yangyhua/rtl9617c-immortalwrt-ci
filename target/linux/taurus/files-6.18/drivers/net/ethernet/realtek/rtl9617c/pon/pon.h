@@ -366,6 +366,7 @@ void rtl_pon_epon_tx_init(struct rtl9617c_pon *pon);
 int rtl_pon_epon_tx_control(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_epon_holdover_set(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_epon_sla_set(struct rtl9617c_pon *pon, const u8 *data, size_t count);
+int rtl_pon_epon_deregister(struct rtl9617c_pon *pon, const u8 *data, size_t count);
 int rtl_pon_mpcp_stop_locked(struct rtl9617c_pon *pon);
 int rtl_pon_mpcp_configure_locked(struct rtl9617c_pon *pon);
 int rtl_pon_pdc_configure_locked(struct rtl9617c_pon *pon);

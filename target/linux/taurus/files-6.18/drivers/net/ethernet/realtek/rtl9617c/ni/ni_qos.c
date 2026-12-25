@@ -94,19 +94,6 @@ struct rtl_ni_qos_state {
 
 static struct rtl_ni_qos_state qos_st;
 
-static int l2te_wait_clear(struct rtl9617c_ni *ni, u32 reg)
-{
-	int retries = 10000;
-
-	while (rtl_ni_read(ni, reg) & L2TE_ACC_BUSY) {
-		if (!--retries)
-			return -ETIMEDOUT;
-		cpu_relax();
-	}
-
-	return 0;
-}
-
 void rtl_ni_fc_ext_init(struct rtl9617c_ni *ni)
 {
 	unsigned int i;
@@ -277,23 +264,22 @@ static int l2te_port_shaper_read_locked(struct rtl9617c_ni *ni,
 					unsigned int port_id,
 					u32 *data0, u32 *data1)
 {
+	u32 words[2];
 	int ret;
 
 	if (port_id > 15)
 		return -EINVAL;
 
-	ret = l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L2TE_SHP_PORT,
+				   RTL_L2TE_SHP_PORT_ACCESS,
+				   L2TE_ACC_BUSY | (port_id & 0xfU),
+				   L2TE_ACC_BUSY,
+				   RTL_L2TE_SHP_PORT_DATA0, words, 2);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | (port_id & 0xfU));
-	ret = l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
-	if (ret)
-		return ret;
-
-	*data0 = rtl_ni_read(ni, RTL_L2TE_SHP_PORT_DATA0);
-	*data1 = rtl_ni_read(ni, RTL_L2TE_SHP_PORT_DATA1);
+	*data0 = words[0];
+	*data1 = words[1];
 	return 0;
 }
 
@@ -302,8 +288,8 @@ static int l2te_port_shaper_set_locked(struct rtl9617c_ni *ni,
 				       bool enable, u64 rate_kbps,
 				       u32 burst_bytes)
 {
-	u32 old_data0 = 0, old_data1 = 0;
-	u32 data0, data1;
+	u32 old_words[2] = { };
+	u32 words[2];
 	int ret;
 
 	if (port_id > 15)
@@ -317,47 +303,56 @@ static int l2te_port_shaper_set_locked(struct rtl9617c_ni *ni,
 		regmap_update_bits(ni->regs, RTL_L2TE_GLB_CTRL,
 				   RTL_L2TE_GLB_SHAPER_EN,
 				   RTL_L2TE_GLB_SHAPER_EN);
-		ret = l2te_port_shaper_read_locked(ni, port_id,
-						   &old_data0, &old_data1);
-		if (ret)
-			return ret;
-	} else {
-		ret = l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
-		if (ret)
-			return ret;
 	}
 
-	te_shaper_pack_words(enable, rate_kbps, burst_bytes, old_data1,
-			     &data0, &data1);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L2TE_SHP_PORT);
+	if (enable) {
+		ret = rtl_ne_ind_read_desc_locked(&ni->ind,
+						  RTL_NE_IND_L2TE_SHP_PORT,
+						  RTL_L2TE_SHP_PORT_ACCESS,
+						  L2TE_ACC_BUSY |
+						  (port_id & 0xfU),
+						  L2TE_ACC_BUSY,
+						  RTL_L2TE_SHP_PORT_DATA0,
+						  old_words, 2);
+		if (ret)
+			goto out;
+	}
 
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA0, data0);
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA1, data1);
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (port_id & 0xfU));
-	return l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
+	te_shaper_pack_words(enable, rate_kbps, burst_bytes, old_words[1],
+			     &words[0], &words[1]);
+
+	ret = rtl_ne_ind_write_desc_locked(&ni->ind, RTL_NE_IND_L2TE_SHP_PORT,
+					   RTL_L2TE_SHP_PORT_ACCESS,
+					   L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+					   (port_id & 0xfU),
+					   L2TE_ACC_BUSY,
+					   RTL_L2TE_SHP_PORT_DATA0, words, 2);
+out:
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L2TE_SHP_PORT);
+	return ret;
 }
 
 static int l3te_port_shaper_read_locked(struct rtl9617c_ni *ni,
 					unsigned int dq_port,
 					u32 *data0, u32 *data1)
 {
+	u32 words[2];
 	int ret;
 
 	if (dq_port > 31)
 		return -EINVAL;
 
-	ret = l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L3TE_SHP_PORT,
+				   RTL_L3TE_SHP_PORT_ACCESS,
+				   L2TE_ACC_BUSY | (dq_port & 0x1fU),
+				   L2TE_ACC_BUSY,
+				   RTL_L3TE_SHP_PORT_DATA0, words, 2);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | (dq_port & 0x1fU));
-	ret = l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
-	if (ret)
-		return ret;
-
-	*data0 = rtl_ni_read(ni, RTL_L3TE_SHP_PORT_DATA0);
-	*data1 = rtl_ni_read(ni, RTL_L3TE_SHP_PORT_DATA1);
+	*data0 = words[0];
+	*data1 = words[1];
 	return 0;
 }
 
@@ -366,9 +361,8 @@ static int l3te_port_shaper_set_locked(struct rtl9617c_ni *ni,
 				       bool enable, u64 rate_kbps,
 				       u32 burst_bytes)
 {
-	u32 old_data0 = 0, old_data1 = 0;
-	u32 data0, data1;
-	unsigned long flags;
+	u32 old_words[2] = { };
+	u32 words[2];
 	int ret;
 
 	if (dq_port > 31)
@@ -380,62 +374,67 @@ static int l3te_port_shaper_set_locked(struct rtl9617c_ni *ni,
 		if (dq_port < 16)
 			rtl_ni_rmw(ni, RTL_L3TE_SHP_PORT_IPG_SEL,
 				   0x3U << (dq_port * 2), 0);
-		spin_lock_irqsave(&ni->te.lock, flags);
+		mutex_lock(&ni->te.glb_lock);
 		regmap_update_bits(ni->regs, RTL_TE_GLB_CTRL,
 				   RTL_TE_GLB_SHAPER_EN,
 				   RTL_TE_GLB_SHAPER_EN);
-		spin_unlock_irqrestore(&ni->te.lock, flags);
-
-		ret = l3te_port_shaper_read_locked(ni, dq_port,
-						   &old_data0, &old_data1);
-		if (ret)
-			return ret;
-	} else {
-		ret = l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
-		if (ret)
-			return ret;
+		mutex_unlock(&ni->te.glb_lock);
 	}
 
-	te_shaper_pack_words(enable, rate_kbps, burst_bytes, old_data1,
-			     &data0, &data1);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L3TE_SHP_PORT);
+	if (enable) {
+		ret = rtl_ne_ind_read_desc_locked(&ni->ind,
+						  RTL_NE_IND_L3TE_SHP_PORT,
+						  RTL_L3TE_SHP_PORT_ACCESS,
+						  L2TE_ACC_BUSY |
+						  (dq_port & 0x1fU),
+						  L2TE_ACC_BUSY,
+						  RTL_L3TE_SHP_PORT_DATA0,
+						  old_words, 2);
+		if (ret)
+			goto out;
+	}
 
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA0, data0);
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA1, data1);
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (dq_port & 0x1fU));
-	return l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
+	te_shaper_pack_words(enable, rate_kbps, burst_bytes, old_words[1],
+			     &words[0], &words[1]);
+
+	ret = rtl_ne_ind_write_desc_locked(&ni->ind, RTL_NE_IND_L3TE_SHP_PORT,
+					   RTL_L3TE_SHP_PORT_ACCESS,
+					   L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+					   (dq_port & 0x1fU),
+					   L2TE_ACC_BUSY,
+					   RTL_L3TE_SHP_PORT_DATA0, words, 2);
+out:
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L3TE_SHP_PORT);
+	return ret;
 }
 
 static int l2te_port_shaper_restore_locked(struct rtl9617c_ni *ni,
 					   unsigned int port_id,
 					   u32 data0, u32 data1)
 {
-	int ret;
+	u32 words[2] = { data0, data1 };
 
-	ret = l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
-	if (ret)
-		return ret;
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA0, data0);
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_DATA1, data1);
-	rtl_ni_write(ni, RTL_L2TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (port_id & 0xfU));
-	return l2te_wait_clear(ni, RTL_L2TE_SHP_PORT_ACCESS);
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2TE_SHP_PORT,
+				     RTL_L2TE_SHP_PORT_ACCESS,
+				     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+				     (port_id & 0xfU),
+				     L2TE_ACC_BUSY,
+				     RTL_L2TE_SHP_PORT_DATA0, words, 2);
 }
 
 static int l3te_port_shaper_restore_locked(struct rtl9617c_ni *ni,
 					   unsigned int dq_port,
 					   u32 data0, u32 data1)
 {
-	int ret;
+	u32 words[2] = { data0, data1 };
 
-	ret = l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
-	if (ret)
-		return ret;
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA0, data0);
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_DATA1, data1);
-	rtl_ni_write(ni, RTL_L3TE_SHP_PORT_ACCESS,
-		     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE | (dq_port & 0x1fU));
-	return l2te_wait_clear(ni, RTL_L3TE_SHP_PORT_ACCESS);
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L3TE_SHP_PORT,
+				     RTL_L3TE_SHP_PORT_ACCESS,
+				     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+				     (dq_port & 0x1fU),
+				     L2TE_ACC_BUSY,
+				     RTL_L3TE_SHP_PORT_DATA0, words, 2);
 }
 
 static void te_policer_pack_words(u64 cir_kbps, u64 pir_kbps, u32 burst_bytes,
@@ -465,6 +464,7 @@ static int l2te_port_policer_read_locked(struct rtl9617c_ni *ni,
 					 unsigned int port_id,
 					 u32 *data0, u32 *data1, u32 *data2)
 {
+	u32 words[3];
 	int ret;
 
 	ASSERT_RTNL();
@@ -472,19 +472,17 @@ static int l2te_port_policer_read_locked(struct rtl9617c_ni *ni,
 	if (port_id > 15)
 		return -EINVAL;
 
-	ret = l2te_wait_clear(ni, RTL_L2TE_POL_PORT_ACCESS);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L2TE_POL_PORT,
+				   RTL_L2TE_POL_PORT_ACCESS,
+				   L2TE_ACC_BUSY | (port_id & 0xfU),
+				   L2TE_ACC_BUSY,
+				   RTL_L2TE_POL_PORT_DATA0, words, 3);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_L2TE_POL_PORT_ACCESS,
-		     L2TE_ACC_BUSY | (port_id & 0xfU));
-	ret = l2te_wait_clear(ni, RTL_L2TE_POL_PORT_ACCESS);
-	if (ret)
-		return ret;
-
-	*data0 = rtl_ni_read(ni, RTL_L2TE_POL_PORT_DATA0);
-	*data1 = rtl_ni_read(ni, RTL_L2TE_POL_PORT_DATA1);
-	*data2 = rtl_ni_read(ni, RTL_L2TE_POL_PORT_DATA2);
+	*data0 = words[0];
+	*data1 = words[1];
+	*data2 = words[2];
 	return 0;
 }
 
@@ -493,17 +491,13 @@ static int l2te_port_policer_set_locked(struct rtl9617c_ni *ni,
 					u64 cir_kbps, u64 pir_kbps,
 					u32 burst_bytes)
 {
-	u32 data0, data1, data2, type;
+	u32 words[3], type;
 	int ret;
 
 	ASSERT_RTNL();
 
 	if (port_id > 15)
 		return -EINVAL;
-
-	ret = l2te_wait_clear(ni, RTL_L2TE_POL_PORT_ACCESS);
-	if (ret)
-		return ret;
 
 	if (enable) {
 		ret = regmap_update_bits(ni->regs, RTL_L2TE_GLB_CTRL,
@@ -512,15 +506,13 @@ static int l2te_port_policer_set_locked(struct rtl9617c_ni *ni,
 		if (ret)
 			return ret;
 		te_policer_pack_words(cir_kbps, pir_kbps, burst_bytes,
-				      &data0, &data1, &data2);
-		rtl_ni_write(ni, RTL_L2TE_POL_PORT_DATA0, data0);
-		rtl_ni_write(ni, RTL_L2TE_POL_PORT_DATA1, data1);
-		rtl_ni_write(ni, RTL_L2TE_POL_PORT_DATA2, data2);
-		wmb();
-		rtl_ni_write(ni, RTL_L2TE_POL_PORT_ACCESS,
-			     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
-			     (port_id & 0xfU));
-		ret = l2te_wait_clear(ni, RTL_L2TE_POL_PORT_ACCESS);
+				      &words[0], &words[1], &words[2]);
+		ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2TE_POL_PORT,
+					    RTL_L2TE_POL_PORT_ACCESS,
+					    L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+					    (port_id & 0xfU),
+					    L2TE_ACC_BUSY,
+					    RTL_L2TE_POL_PORT_DATA0, words, 3);
 		if (ret)
 			return ret;
 	}
@@ -539,6 +531,7 @@ static int l3te_port_policer_read_locked(struct rtl9617c_ni *ni,
 					 unsigned int port_id,
 					 u32 *data0, u32 *data1, u32 *data2)
 {
+	u32 words[3];
 	int ret;
 
 	ASSERT_RTNL();
@@ -546,19 +539,17 @@ static int l3te_port_policer_read_locked(struct rtl9617c_ni *ni,
 	if (port_id >= NI_POL_PORT_SLOTS)
 		return -EINVAL;
 
-	ret = l2te_wait_clear(ni, RTL_L3TE_POL_PORT_ACCESS);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L3TE_POL_PORT,
+				   RTL_L3TE_POL_PORT_ACCESS,
+				   L2TE_ACC_BUSY | (port_id & 0x7U),
+				   L2TE_ACC_BUSY,
+				   RTL_L3TE_POL_PORT_DATA0, words, 3);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_L3TE_POL_PORT_ACCESS,
-		     L2TE_ACC_BUSY | (port_id & 0x7U));
-	ret = l2te_wait_clear(ni, RTL_L3TE_POL_PORT_ACCESS);
-	if (ret)
-		return ret;
-
-	*data0 = rtl_ni_read(ni, RTL_L3TE_POL_PORT_DATA0);
-	*data1 = rtl_ni_read(ni, RTL_L3TE_POL_PORT_DATA1);
-	*data2 = rtl_ni_read(ni, RTL_L3TE_POL_PORT_DATA2);
+	*data0 = words[0];
+	*data1 = words[1];
+	*data2 = words[2];
 	return 0;
 }
 
@@ -572,7 +563,7 @@ static int l3te_port_policer_set_locked(struct rtl9617c_ni *ni,
 					u64 cir_kbps, u64 pir_kbps,
 					u32 burst_bytes)
 {
-	u32 data0, data1, data2, type;
+	u32 words[3], type;
 	int ret;
 
 	ASSERT_RTNL();
@@ -580,24 +571,18 @@ static int l3te_port_policer_set_locked(struct rtl9617c_ni *ni,
 	if (port_id >= NI_POL_PORT_SLOTS)
 		return -EINVAL;
 
-	ret = l2te_wait_clear(ni, RTL_L3TE_POL_PORT_ACCESS);
-	if (ret)
-		return ret;
-
 	if (enable) {
 		ret = rtl_te_policer_ensure_ready(&ni->te);
 		if (ret)
 			return ret;
 		te_policer_pack_words(cir_kbps, pir_kbps, burst_bytes,
-				      &data0, &data1, &data2);
-		rtl_ni_write(ni, RTL_L3TE_POL_PORT_DATA0, data0);
-		rtl_ni_write(ni, RTL_L3TE_POL_PORT_DATA1, data1);
-		rtl_ni_write(ni, RTL_L3TE_POL_PORT_DATA2, data2);
-		wmb();
-		rtl_ni_write(ni, RTL_L3TE_POL_PORT_ACCESS,
-			     L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
-			     (port_id & 0x7U));
-		ret = l2te_wait_clear(ni, RTL_L3TE_POL_PORT_ACCESS);
+				      &words[0], &words[1], &words[2]);
+		ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L3TE_POL_PORT,
+					    RTL_L3TE_POL_PORT_ACCESS,
+					    L2TE_ACC_BUSY | L2TE_ACC_RBW_WRITE |
+					    (port_id & 0x7U),
+					    L2TE_ACC_BUSY,
+					    RTL_L3TE_POL_PORT_DATA0, words, 3);
 		if (ret)
 			return ret;
 	}

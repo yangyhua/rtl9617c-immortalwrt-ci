@@ -530,38 +530,45 @@ void rtl_fe_fdb_key(u32 words[RTL_FE_FDB_WORDS], const u8 *mac)
 	words[0] = FE_FDB_KEY_INIT;
 }
 
-int rtl_fe_indirect(struct rtl_fe *fe, unsigned int reg, u32 cmd)
+static enum rtl_ne_ind_chan rtl_fe_table_chan(unsigned int cmd_reg)
 {
-	u32 busy = (reg == RTL_FE_CACHE_CMD || reg == RTL_FE_SYNC_CMD) ?
-		   RTL_NI_INDIRECT_BUSY_LOW : RTL_NI_INDIRECT_BUSY;
-
-	return rtl_ne_indirect(fe->regs, reg, cmd, busy);
+	switch (cmd_reg) {
+	case RTL_FE_MASK_CMD:
+		return RTL_NE_IND_L3FE_MASK;
+	case RTL_FE_CAM_CMD:
+		return RTL_NE_IND_L3FE_CAM;
+	case RTL_FE_CLASSIFIER_CMD:
+		return RTL_NE_IND_L3FE_CLS_FIB;
+	case RTL_FE_CLS_KEY_CMD:
+		return RTL_NE_IND_L3FE_CLS_KEY;
+	case RTL_FE_COUNTER_CMD:
+		return RTL_NE_IND_L3FE_COUNTER;
+	case RTL_FE_RX_COUNTER_CMD:
+		return RTL_NE_IND_L3FE_RX_COUNTER;
+	default:
+		WARN_ON_ONCE(1);
+		return RTL_NE_IND_L3FE_RX_COUNTER;
+	}
 }
 
 static int rtl_fe_table_read(struct rtl_fe *fe, unsigned int cmd_reg, u32 cmd,
 			     unsigned int data_reg, u32 *words, unsigned int count)
 {
-	unsigned int i;
-	int ret;
-
-	ret = rtl_fe_indirect(fe, cmd_reg, RTL_NI_INDIRECT_ACCESS | cmd);
-	if (ret)
-		return ret;
-	for (i = 0; i < count; i++)
-		words[i] = rtl_fe_read(fe, data_reg - i * 4);
-	return 0;
+	return rtl_ne_ind_read_desc(fe->ind, rtl_fe_table_chan(cmd_reg),
+				    cmd_reg, RTL_NI_INDIRECT_ACCESS | cmd,
+				    RTL_NI_INDIRECT_BUSY, data_reg,
+				    words, count);
 }
 
 static int rtl_fe_table_write(struct rtl_fe *fe, unsigned int cmd_reg, u32 cmd,
 			      unsigned int data_reg, const u32 *words,
 			      unsigned int count)
 {
-	unsigned int i;
-
-	for (i = 0; i < count; i++)
-		rtl_fe_write(fe, data_reg - i * 4, words[i]);
-	return rtl_fe_indirect(fe, cmd_reg, RTL_NI_INDIRECT_ACCESS |
-			       RTL_NI_INDIRECT_WRITE | cmd);
+	return rtl_ne_ind_write_desc(fe->ind, rtl_fe_table_chan(cmd_reg),
+				     cmd_reg, RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | cmd,
+				     RTL_NI_INDIRECT_BUSY, data_reg,
+				     words, count);
 }
 
 int rtl_fe_mask_write(struct rtl_fe *fe, unsigned int index,
@@ -656,64 +663,93 @@ static unsigned int rtl_fe_age_shift(unsigned int index)
 	return (index % FE_AGE_PER_REG) * FE_AGE_BITS;
 }
 
-int rtl_fe_age_write(struct rtl_fe *fe, unsigned int index, unsigned int age)
+int rtl_fe_age_write_locked(struct rtl_fe *fe, unsigned int index,
+			    unsigned int age)
 {
 	unsigned int row = index / FE_AGE_SLOTS;
 	int ret;
 
-	ret = rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS | row);
-	if (ret)
-		return ret;
-	rtl_fe_rmw(fe, rtl_fe_age_reg(index), GENMASK(3, 0) << rtl_fe_age_shift(index),
-		   (age & GENMASK(3, 0)) << rtl_fe_age_shift(index));
-	return rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS |
-			       RTL_NI_INDIRECT_WRITE | row);
+	lockdep_assert_held(&fe->age_lock);
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L3FE_AGE);
+	ret = rtl_ne_ind_exec_locked(fe->ind, RTL_NE_IND_L3FE_AGE,
+				     RTL_FE_AGE_CMD,
+				     RTL_NI_INDIRECT_ACCESS | row,
+				     RTL_NI_INDIRECT_BUSY);
+	if (!ret) {
+		unsigned int reg = rtl_fe_age_reg(index);
+		u32 val = readl(fe->ind->base + reg);
+
+		val &= ~(GENMASK(3, 0) << rtl_fe_age_shift(index));
+		val |= (age & GENMASK(3, 0)) << rtl_fe_age_shift(index);
+		writel(val, fe->ind->base + reg);
+		ret = rtl_ne_ind_exec_locked(fe->ind, RTL_NE_IND_L3FE_AGE,
+					     RTL_FE_AGE_CMD,
+					     RTL_NI_INDIRECT_ACCESS |
+					     RTL_NI_INDIRECT_WRITE | row,
+					     RTL_NI_INDIRECT_BUSY);
+	}
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L3FE_AGE);
+	return ret;
+}
+
+int rtl_fe_age_write(struct rtl_fe *fe, unsigned int index, unsigned int age)
+{
+	int ret;
+
+	mutex_lock(&fe->age_lock);
+	ret = rtl_fe_age_write_locked(fe, index, age);
+	mutex_unlock(&fe->age_lock);
+	return ret;
 }
 
 int rtl_fe_age_read(struct rtl_fe *fe, unsigned int index, unsigned int *age)
 {
 	int ret;
 
-	ret = rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS |
-			      index / FE_AGE_SLOTS);
-	if (ret)
-		return ret;
-	*age = (rtl_fe_read(fe, rtl_fe_age_reg(index)) >> rtl_fe_age_shift(index)) &
-	       GENMASK(3, 0);
-	return 0;
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L3FE_AGE);
+	ret = rtl_ne_ind_exec_locked(fe->ind, RTL_NE_IND_L3FE_AGE,
+				     RTL_FE_AGE_CMD,
+				     RTL_NI_INDIRECT_ACCESS |
+				     (index / FE_AGE_SLOTS),
+				     RTL_NI_INDIRECT_BUSY);
+	if (!ret)
+		*age = (readl(fe->ind->base + rtl_fe_age_reg(index)) >>
+			rtl_fe_age_shift(index)) & GENMASK(3, 0);
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L3FE_AGE);
+	return ret;
 }
 
 int rtl_fe_age_row_read(struct rtl_fe *fe, unsigned int row,
 			u32 words[RTL_FE_AGE_ROW_WORDS])
 {
-	unsigned int i;
-	int ret;
-
-	ret = rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS | row);
-	if (ret)
-		return ret;
-	for (i = 0; i < RTL_FE_AGE_ROW_WORDS; i++)
-		words[i] = rtl_fe_read(fe, RTL_FE_AGE_DATA - i * 4);
-	return 0;
+	return rtl_ne_ind_read_desc(fe->ind, RTL_NE_IND_L3FE_AGE,
+				    RTL_FE_AGE_CMD,
+				    RTL_NI_INDIRECT_ACCESS | row,
+				    RTL_NI_INDIRECT_BUSY, RTL_FE_AGE_DATA,
+				    words, RTL_FE_AGE_ROW_WORDS);
 }
 
 int rtl_fe_age_row_write(struct rtl_fe *fe, unsigned int row,
 			 const u32 words[RTL_FE_AGE_ROW_WORDS])
 {
-	unsigned int i;
-
-	for (i = 0; i < RTL_FE_AGE_ROW_WORDS; i++)
-		rtl_fe_write(fe, RTL_FE_AGE_DATA - i * 4, words[i]);
-	return rtl_fe_indirect(fe, RTL_FE_AGE_CMD, RTL_NI_INDIRECT_ACCESS |
-			       RTL_NI_INDIRECT_WRITE | row);
+	return rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L3FE_AGE,
+				     RTL_FE_AGE_CMD,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | row,
+				     RTL_NI_INDIRECT_BUSY, RTL_FE_AGE_DATA,
+				     words, RTL_FE_AGE_ROW_WORDS);
 }
 
 int rtl_fe_cache_command(struct rtl_fe *fe, unsigned int index, u16 crc16,
 			 unsigned int command)
 {
-	rtl_fe_write(fe, RTL_FE_CACHE_DATA, (index % FE_AGE_SLOTS) |
-		     ((u32)crc16 << 5) | FE_CACHE_VALID | (command << 30));
-	return rtl_fe_indirect(fe, RTL_FE_CACHE_CMD, 1);
+	u32 val = (index % FE_AGE_SLOTS) | ((u32)crc16 << 5) |
+		  FE_CACHE_VALID | (command << 30);
+
+	return rtl_ne_ind_write_desc(fe->ind, RTL_NE_IND_L3FE_CACHE,
+				     RTL_FE_CACHE_CMD, 1,
+				     RTL_NI_INDIRECT_BUSY_LOW,
+				     RTL_FE_CACHE_DATA, &val, 1);
 }
 
 int rtl_fe_cam_protocol_get(struct rtl_fe *fe, struct rtl_fe_cam_protocol *cam,
@@ -721,7 +757,7 @@ int rtl_fe_cam_protocol_get(struct rtl_fe *fe, struct rtl_fe_cam_protocol *cam,
 {
 	unsigned int count = bank == 2 ? 63 : 15;
 	unsigned int width = bank == 2 ? 5 : 3;
-	unsigned int index, free = count, i;
+	unsigned int index, free = count;
 	u32 words[RTL_FE_CAM_WORDS];
 	int ret;
 
@@ -749,10 +785,8 @@ int rtl_fe_cam_protocol_get(struct rtl_fe *fe, struct rtl_fe_cam_protocol *cam,
 	cam->created = true;
 	memset(words, 0, sizeof(words));
 	words[0] = protocol | BIT(16);
-	for (i = 0; i < width; i++)
-		rtl_fe_write(fe, RTL_FE_CAM_DATA - i * 4, words[i]);
-	ret = rtl_fe_indirect(fe, RTL_FE_CAM_CMD, RTL_NI_INDIRECT_ACCESS |
-			      RTL_NI_INDIRECT_WRITE | (bank << 16) | free);
+	ret = rtl_fe_table_write(fe, RTL_FE_CAM_CMD, (bank << 16) | free,
+				 RTL_FE_CAM_DATA, words, width);
 	if (ret)
 		return ret;
 	return free + 1;
@@ -1231,22 +1265,37 @@ int rtl_fe_counter_read(struct rtl_fe *fe, unsigned int index,
 int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
 		       u32 words[RTL_FE_FDB_WORDS], u32 *result)
 {
-	u32 control = rtl_fe_read(fe, RTL_L2FE_L2E_CTRL);
+	void __iomem *base = fe->ind->base;
 	unsigned int i;
+	u32 control;
 	int ret;
 
-	rtl_fe_write(fe, RTL_L2FE_L2E_CTRL, control | BIT(31));
-	for (i = 0; i < RTL_FE_FDB_WORDS; i++)
-		rtl_fe_write(fe, RTL_L2FE_L2E_FDB_DATA0 - i * 4, words[i]);
-	rtl_fe_write(fe, RTL_L2FE_L2E_FDB_CMD_RET, 0);
-	ret = rtl_fe_indirect(fe, RTL_L2FE_L2E_FDB_ACCESS,
-			      RTL_NI_INDIRECT_ACCESS | command);
-	rtl_fe_write(fe, RTL_L2FE_L2E_CTRL, control);
-	if (ret)
-		return ret;
-
-	*result = rtl_fe_read(fe, RTL_L2FE_L2E_FDB_CMD_RET);
-	for (i = 0; i < RTL_FE_FDB_WORDS; i++)
-		words[i] = rtl_fe_read(fe, RTL_L2FE_L2E_FDB_DATA0 - i * 4);
-	return 0;
+	rtl_ne_ind_lock(fe->ind, RTL_NE_IND_L2FE_FDB);
+	control = readl(base + RTL_L2FE_L2E_CTRL);
+	writel(control | BIT(31), base + RTL_L2FE_L2E_CTRL);
+	ret = rtl_ne_ind_wait_timeout_locked(fe->ind, RTL_NE_IND_L2FE_FDB,
+					     RTL_L2FE_L2E_FDB_ACCESS,
+					     RTL_NI_INDIRECT_BUSY,
+					     RTL_NE_IND_SLOW_TIMEOUT_US);
+	if (!ret) {
+		for (i = 0; i < RTL_FE_FDB_WORDS; i++)
+			writel(words[i],
+			       base + RTL_L2FE_L2E_FDB_DATA0 - i * 4);
+		writel(0, base + RTL_L2FE_L2E_FDB_CMD_RET);
+		writel(RTL_NI_INDIRECT_ACCESS | command,
+		       base + RTL_L2FE_L2E_FDB_ACCESS);
+		ret = rtl_ne_ind_wait_timeout_locked(fe->ind,
+						     RTL_NE_IND_L2FE_FDB,
+						     RTL_L2FE_L2E_FDB_ACCESS,
+						     RTL_NI_INDIRECT_BUSY,
+						     RTL_NE_IND_SLOW_TIMEOUT_US);
+	}
+	if (!ret) {
+		*result = readl(base + RTL_L2FE_L2E_FDB_CMD_RET);
+		for (i = 0; i < RTL_FE_FDB_WORDS; i++)
+			words[i] = readl(base + RTL_L2FE_L2E_FDB_DATA0 - i * 4);
+	}
+	writel(control, base + RTL_L2FE_L2E_CTRL);
+	rtl_ne_ind_unlock(fe->ind, RTL_NE_IND_L2FE_FDB);
+	return ret;
 }
