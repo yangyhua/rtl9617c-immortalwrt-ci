@@ -102,23 +102,23 @@ def write_makefile(dest, ctrl, tag):
     if userid:
         lines.append('  USERID:=' + userid)
     lines += [
-        'enddefine',
+        'endef',
         '',
     ]
     if conffiles:
         lines += ['define Package/$(PKG_NAME)/conffiles']
         lines += conffiles
-        lines += ['enddefine', '']
+        lines += ['endef', '']
     lines += [
         'define Build/Prepare',
-        'enddefine',
+        'endef',
         '',
         'define Build/Compile',
-        'enddefine',
+        'endef',
         '',
         'define Package/$(PKG_NAME)/install',
         '\t$(CP) -a ./files/. $(1)/',
-        'enddefine',
+        'endef',
         '',
         '$(eval $(call BuildPackage,$(PKG_NAME)))',
         '',

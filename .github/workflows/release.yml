@@ -113,7 +113,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: package/passwall2-prebuilt
-          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
+          # -v2：旧缓存中的 Makefile 含 enddefine 拼写错误（应为 endef），make 无法解析，
+          # 必须用固定生成器版本重新展开；后续生成器再有格式变更时递增版本号。
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}-v2
 
       - name: Expand PassWall2 prebuilt packages
         if: steps.pw2cache.outputs.cache-hit != 'true'
@@ -130,6 +132,14 @@ jobs:
             test -f "package/passwall2-prebuilt/$pkg/Makefile" || {
               echo "::error::PassWall2 预编译包缺失：$pkg"; exit 1;
             }
+          done
+          # Makefile 语法防护：模板曾把 endef 误写成 enddefine，导致 DUMP 静默失败、
+          # 包永远进不了 Kconfig；此处确保每个 Makefile 都有终止符且无错误拼写。
+          bad=$(grep -rl 'enddefine' package/passwall2-prebuilt 2>/dev/null || true)
+          test -z "$bad" || { echo "::error::预编译 Makefile 含 enddefine（应为 endef）: $bad"; exit 1; }
+          for mk in package/passwall2-prebuilt/*/Makefile; do
+            grep -q '^endef$' "$mk" || { echo "::error::$mk 缺少 endef 终止符"; exit 1; }
+            grep -q '$(eval $(call BuildPackage' "$mk" || { echo "::error::$mk 缺少 BuildPackage"; exit 1; }
           done
           echo "PassWall2 预编译包就绪：$PW2_ARCH / $(cat package/passwall2-prebuilt/.tag)"
 
@@ -700,7 +710,9 @@ jobs:
             tmp/info/.files-packageinfo.* tmp/info/.files-packageinfo-* \
             tmp/info/.overrides-packageinfo-* \
             tmp/.packageinfo tmp/.config-package.in
-          make -j1 -r -s -f include/scan.mk SCAN_TARGET=packageinfo SCAN_DIR=package \
+          # TOPDIR 必须显式传入：直接 -f include/scan.mk 时根 Makefile 未运行，
+          # $(TOPDIR) 为空会导致 include /rules.mk、写 /tmp/info 等致命错误。
+          make -j1 -r -s -f include/scan.mk TOPDIR="$(pwd)" SCAN_TARGET=packageinfo SCAN_DIR=package \
             SCAN_NAME=package SCAN_DEPTH=5 SCAN_EXTRA="" SCAN_COOKIE=defconfig IS_TTY=1
           touch tmp/info/.scan-packageinfo.stamp
           ./scripts/package-metadata.pl config tmp/.packageinfo > tmp/.config-package.in
