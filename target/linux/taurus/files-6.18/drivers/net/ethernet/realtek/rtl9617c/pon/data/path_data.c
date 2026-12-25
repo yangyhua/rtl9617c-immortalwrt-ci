@@ -106,7 +106,7 @@ unlock:
 	}
 	return ret;
 drop:
-	dev->stats.tx_dropped++;
+	DEV_STATS_INC(dev, tx_dropped);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
@@ -142,13 +142,13 @@ void rtl_pon_itu_data_receive(struct rtl9617c_pon *pon, struct napi_struct *napi
 				wire->tag[i] = (struct rtl9617c_bridge_tag){input.tag[i].tci, input.tag[i].tpid};
 		}
 	}
-	dev->stats.rx_packets++;
-	dev->stats.rx_bytes += skb->len;
+	DEV_STATS_INC(dev, rx_packets);
+	DEV_STATS_ADD(dev, rx_bytes, skb->len);
 	skb->protocol = eth_type_trans(skb, dev);
 	napi_gro_receive(napi, skb);
 	return;
 drop:
-	if (dev) dev->stats.rx_dropped++;
+	if (dev) DEV_STATS_INC(dev, rx_dropped);
 	dev_kfree_skb_any(skb);
 }
 

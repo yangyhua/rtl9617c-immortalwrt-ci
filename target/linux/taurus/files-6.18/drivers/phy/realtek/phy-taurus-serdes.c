@@ -53,6 +53,7 @@
 #define TAURUS_SDS_REG_P7_R17		0xf1
 #define TAURUS_SDS_PAGE_REGS		32
 #define TAURUS_SDS_WRITE_DELAY_US	10
+#define TAURUS_SDS_CMD_TIMEOUT_US	10000U
 #define TAURUS_SDS_CLK_POLL_US		(10 * USEC_PER_MSEC)
 #define TAURUS_SDS_CLK_TIMEOUT_US	(1500 * USEC_PER_MSEC)
 #define TAURUS_SDS_SETTLE_MS		400
@@ -135,6 +136,7 @@ struct taurus_serdes {
 	struct mutex lock;
 	int speed;
 	int sds_speed;
+	bool fpga;
 	enum taurus_p6_fpga_mode p6_fpga_mode;
 };
 
@@ -310,23 +312,32 @@ static void taurus_sds_rmw(void __iomem *reg, u32 mask, u32 val)
 	writel((readl(reg) & ~mask) | val, reg);
 }
 
+static void taurus_sds_wait_access(struct taurus_serdes *serdes)
+{
+	u32 val;
+
+	readl_poll_timeout(serdes->sds + TAURUS_SDS_IND_CMD, val,
+			   !(val & TAURUS_SDS_IND_CMD_ACCESS),
+			   TAURUS_SDS_WRITE_DELAY_US,
+			   TAURUS_SDS_CMD_TIMEOUT_US);
+}
+
 static u16 taurus_sds_read(struct taurus_serdes *serdes, u32 addr)
 {
 	writel(TAURUS_SDS_IND_CMD_ACCESS |
 	       FIELD_PREP(TAURUS_SDS_IND_CMD_ADDR, addr),
 	       serdes->sds + TAURUS_SDS_IND_CMD);
-	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
+	taurus_sds_wait_access(serdes);
 	return readl(serdes->sds + TAURUS_SDS_IND_RDATA) & 0xffff;
 }
 
 static void taurus_sds_write(struct taurus_serdes *serdes, u32 addr, u16 val)
 {
 	writel(val, serdes->sds + TAURUS_SDS_IND_DATA);
-	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
 	writel(TAURUS_SDS_IND_CMD_ACCESS | TAURUS_SDS_IND_CMD_WRITE |
 	       FIELD_PREP(TAURUS_SDS_IND_CMD_ADDR, addr),
 	       serdes->sds + TAURUS_SDS_IND_CMD);
-	usleep_range(TAURUS_SDS_WRITE_DELAY_US, 2 * TAURUS_SDS_WRITE_DELAY_US);
+	taurus_sds_wait_access(serdes);
 }
 
 static void taurus_sds_write_pages(struct taurus_serdes *serdes,
@@ -372,6 +383,7 @@ static int taurus_sds_configure(struct taurus_serdes *serdes,
 	writel(TAURUS_SDS_PMA_CTRL_INIT, serdes->sds + TAURUS_SDS_IND_DATA);
 	writel(TAURUS_SDS_IND_CMD_ACCESS | TAURUS_SDS_IND_CMD_WRITE | pma_addr,
 	       serdes->sds + TAURUS_SDS_IND_CMD);
+	taurus_sds_wait_access(serdes);
 	usleep_range(1000, 2000);
 
 	taurus_sds_write_pages(serdes, common, num_common);
@@ -580,11 +592,11 @@ static int taurus_serdes_reset(struct phy *phy)
 	struct taurus_serdes_phy *sphy = phy_get_drvdata(phy);
 	struct taurus_serdes *serdes = sphy->serdes;
 
-	if (sphy->target != TAURUS_SERDES_SDS_P6 || !sphy->cane_fpga)
-		return 0;
-
 	mutex_lock(&serdes->lock);
-	taurus_p6_fpga_apply_locked(serdes);
+	if (sphy->target != TAURUS_SERDES_SDS_P6)
+		serdes->speed = SPEED_UNKNOWN;
+	if (sphy->target != TAURUS_SERDES_LANE_P4)
+		serdes->sds_speed = SPEED_UNKNOWN;
 	mutex_unlock(&serdes->lock);
 	return 0;
 }
@@ -635,6 +647,8 @@ static int taurus_serdes_set_mode(struct phy *phy, enum phy_mode mode,
 		ret = taurus_sds_configure(serdes, m, sphy->cane_fpga);
 	if (!ret && sphy->target != TAURUS_SERDES_SDS_P6)
 		taurus_lane_rate(serdes, m->speed);
+	if (!ret && sphy->target == TAURUS_SERDES_SDS_P6 && sphy->cane_fpga)
+		taurus_p6_fpga_apply_locked(serdes);
 	mutex_unlock(&serdes->lock);
 	return ret;
 }
@@ -688,6 +702,8 @@ static int taurus_serdes_register_phy(struct taurus_serdes *serdes,
 	sphy->serdes = serdes;
 	sphy->target = target;
 	sphy->cane_fpga = np && of_property_read_bool(np, "realtek,sds-cane-fpga");
+	if (sphy->cane_fpga)
+		serdes->fpga = true;
 
 	phy = devm_phy_create(serdes->dev, np, &taurus_serdes_ops);
 	if (IS_ERR(phy))
@@ -753,10 +769,15 @@ static ssize_t p6_fpga_mode_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&serdes->lock);
+	if (!serdes->fpga) {
+		mutex_unlock(&serdes->lock);
+		return -EOPNOTSUPP;
+	}
 	serdes->p6_fpga_mode = mode;
-	if (mode == TAURUS_P6_FPGA_CANE)
-		taurus_sds_rmw(serdes->sds + TAURUS_SDS_MISC,
-			       TAURUS_SDS_MISC_CFG_FB_ON, 0);
+	taurus_sds_rmw(serdes->sds + TAURUS_SDS_MISC,
+		       TAURUS_SDS_MISC_CFG_FB_ON,
+		       mode == TAURUS_P6_FPGA_CANE ? 0 :
+		       TAURUS_SDS_MISC_CFG_FB_ON);
 	taurus_p6_fpga_apply_locked(serdes);
 	mutex_unlock(&serdes->lock);
 	return count;

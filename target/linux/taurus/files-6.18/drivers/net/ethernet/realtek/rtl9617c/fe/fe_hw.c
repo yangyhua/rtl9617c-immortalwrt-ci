@@ -596,15 +596,34 @@ int rtl_fe_mask_read(struct rtl_fe *fe, unsigned int index,
 
 void rtl_fe_dma_tables(struct rtl_fe *fe, u32 address, u32 address_high)
 {
+	u64 base;
+
+	BUILD_BUG_ON(RTL_FE_HASH_BYTES != RTL_FE_ACTION_OFFSET);
+	BUILD_BUG_ON(RTL_FE_OVERFLOW_OFFSET !=
+		     RTL_FE_ACTION_OFFSET +
+		     RTL_FE_HASH_ENTRIES * RTL_FE_ACTION_BYTES);
+	BUILD_BUG_ON(RTL_FE_DEFAULT_OFFSET !=
+		     RTL_FE_OVERFLOW_OFFSET +
+		     RTL_FE_OVERFLOW_ENTRIES * RTL_FE_ACTION_BYTES);
+	BUILD_BUG_ON(RTL_FE_DEFAULT_OFFSET +
+		     RTL_FE_DEFAULT_ENTRIES * 16 > RTL_FE_MEMORY_BYTES);
+	BUILD_BUG_ON(RTL_FE_MEMORY_BYTES > 0xffffffffUL);
+
 	rtl_fe_write(fe, RTL_FE_HS_CACHE_MISC, 0);
 	rtl_fe_write(fe, RTL_FE_HASH_BASE_HIGH, address_high);
 	rtl_fe_write(fe, RTL_FE_HASH_BASE_LOW, address);
-	rtl_fe_write(fe, RTL_FE_ACTION_BASE_HIGH, address_high);
-	rtl_fe_write(fe, RTL_FE_ACTION_BASE_LOW, address + RTL_FE_ACTION_OFFSET);
-	rtl_fe_write(fe, RTL_FE_OVERFLOW_BASE_HIGH, address_high);
-	rtl_fe_write(fe, RTL_FE_OVERFLOW_BASE_LOW, address + RTL_FE_OVERFLOW_OFFSET);
-	rtl_fe_write(fe, RTL_FE_DEFAULT_BASE_HIGH, address_high);
-	rtl_fe_write(fe, RTL_FE_DEFAULT_BASE_LOW, address + RTL_FE_DEFAULT_OFFSET);
+	base = (u64)address + RTL_FE_ACTION_OFFSET;
+	rtl_fe_write(fe, RTL_FE_ACTION_BASE_HIGH,
+		     address_high + upper_32_bits(base));
+	rtl_fe_write(fe, RTL_FE_ACTION_BASE_LOW, lower_32_bits(base));
+	base = (u64)address + RTL_FE_OVERFLOW_OFFSET;
+	rtl_fe_write(fe, RTL_FE_OVERFLOW_BASE_HIGH,
+		     address_high + upper_32_bits(base));
+	rtl_fe_write(fe, RTL_FE_OVERFLOW_BASE_LOW, lower_32_bits(base));
+	base = (u64)address + RTL_FE_DEFAULT_OFFSET;
+	rtl_fe_write(fe, RTL_FE_DEFAULT_BASE_HIGH,
+		     address_high + upper_32_bits(base));
+	rtl_fe_write(fe, RTL_FE_DEFAULT_BASE_LOW, lower_32_bits(base));
 	rtl_fe_rmw(fe, RTL_FE_BUCKET_CFG, 0x300ff, 3 | (7 << 2) | (4 << 5));
 	rtl_fe_write(fe, RTL_FE_ACTION_SLOT_CFG, RTL_FE_ACTION_WIDTH_384);
 	rtl_fe_write(fe, RTL_FE_DEFAULT_SLOT_CFG, 1);

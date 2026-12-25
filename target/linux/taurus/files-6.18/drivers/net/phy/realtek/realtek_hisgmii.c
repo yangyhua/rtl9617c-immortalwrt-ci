@@ -216,57 +216,57 @@ static int rtl8221b_hisgmii_load_patch(struct phy_device *phydev)
 
 	ret = rtl8221b_hisgmii_patch_request(phydev, true);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = rtl8221b_hisgmii_sram_write(phydev, RTL8221B_SRAM_PATCH_KEY,
 					  RTL8221B_PATCH_KEY);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = rtl8221b_hisgmii_sram_write(phydev, RTL8221B_VND2_PATCH_KEY,
 					  RTL8221B_PATCH_KEY_EN);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 
 	ret = phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_CTRL,
 			       RTL8221B_PATCH_CTRL_RAM);
 	if (ret < 0)
-		return ret;
+		goto err_clear_ram;
 	ret = rtl8221b_hisgmii_write_regs(phydev, rtl8221b_patch_ram,
 					  ARRAY_SIZE(rtl8221b_patch_ram));
 	if (ret < 0)
-		return ret;
+		goto err_clear_ram;
 	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_CTRL,
 				 RTL8221B_PATCH_CTRL_RAM);
 	if (ret < 0)
-		return ret;
+		goto err_clear_ram;
 
 	ret = rtl8221b_hisgmii_write_regs(phydev, rtl8221b_patch_regs,
 					  ARRAY_SIZE(rtl8221b_patch_regs));
 	if (ret < 0)
-		return ret;
+		goto err_release;
 
 	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
 				 RTL8221B_VND2_PATCH_LOCK_CTRL,
 				 RTL8221B_PATCH_LOCK_EN);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_LOCK, 0);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = phy_set_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_LOCK_CTRL,
 			       RTL8221B_PATCH_LOCK_EN);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 
 	ret = rtl8221b_hisgmii_sram_write(phydev, 0, 0);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_KEY,
 				 RTL8221B_PATCH_KEY_EN);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 	ret = rtl8221b_hisgmii_sram_write(phydev, RTL8221B_SRAM_PATCH_KEY, 0);
 	if (ret < 0)
-		return ret;
+		goto err_release;
 
 	ret = rtl8221b_hisgmii_patch_request(phydev, false);
 	if (ret < 0)
@@ -279,6 +279,16 @@ static int rtl8221b_hisgmii_load_patch(struct phy_device *phydev)
 
 	return rtl8221b_hisgmii_sram_write(phydev, RTL8221B_SRAM_PATCH_FLAG,
 					   RTL8221B_SRAM_PATCH_DONE);
+
+err_clear_ram:
+	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_CTRL,
+			   RTL8221B_PATCH_CTRL_RAM);
+err_release:
+	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PATCH_KEY,
+			   RTL8221B_PATCH_KEY_EN);
+	rtl8221b_hisgmii_sram_write(phydev, RTL8221B_SRAM_PATCH_KEY, 0);
+	rtl8221b_hisgmii_patch_request(phydev, false);
+	return ret;
 }
 
 static int rtl8221b_hisgmii_enable(struct phy_device *phydev)
@@ -396,6 +406,27 @@ int rtl8221b_hisgmii_config_init(struct phy_device *phydev)
 	__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces);
 	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
 	return 0;
+}
+
+int rtl8221b_hisgmii_get_rate_matching(struct phy_device *phydev,
+				       phy_interface_t iface)
+{
+	struct rtl8221b_hisgmii_priv *priv = phydev->priv;
+
+	if (iface != PHY_INTERFACE_MODE_2500BASEX)
+		return RATE_MATCH_NONE;
+
+	switch (priv->serdes_option_mode) {
+	case RTL8221B_SERDES_OPT_2500X:
+	case RTL8221B_SERDES_OPT_HISGMII:
+		if (priv->serdes_option)
+			return RATE_MATCH_PAUSE;
+		break;
+	default:
+		break;
+	}
+
+	return RATE_MATCH_NONE;
 }
 
 int rtl8221b_hisgmii_get_features(struct phy_device *phydev)

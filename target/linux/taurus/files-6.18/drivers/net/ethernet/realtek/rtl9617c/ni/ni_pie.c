@@ -24,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#include "../rtl9617c_regs.h"
 #include "ni_te_flow.h"
 #include "ni_pie.h"
 
@@ -60,7 +61,11 @@ static int pie_voq_map_write_locked(struct rtl_te_flow *te, u8 lpid, u8 cos,
 {
 	u32 addr = (((u32)lpid & 0x1fU) << 3) | (cos & 0x7U);
 	u32 data = (pie_voq & 0xfU) | (ena ? BIT(4) : 0U);
+	int ret;
 
+	ret = pie_voq_map_wait(te);
+	if (ret)
+		return ret;
 	pie_write(te, L3TE_PIE_VOQ_MAP_DATA, data);
 	pie_write(te, L3TE_PIE_VOQ_MAP_ACC,
 		  L3TE_IND_BUSY | L3TE_IND_WRITE | addr);
@@ -74,6 +79,9 @@ static int pie_voq_map_read_locked(struct rtl_te_flow *te, u8 lpid, u8 cos,
 	u32 data;
 	int ret;
 
+	ret = pie_voq_map_wait(te);
+	if (ret)
+		return ret;
 	pie_write(te, L3TE_PIE_VOQ_MAP_ACC, L3TE_IND_BUSY | addr);
 	ret = pie_voq_map_wait(te);
 	if (ret)
@@ -289,28 +297,32 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 		tok[ntok++] = t;
 	}
 
+	if (cur && *skip_spaces(cur))
+		return -EINVAL;
+
 	if (!strcmp(cmd, "reset")) {
+		if (ntok)
+			return -EINVAL;
 		ret = pie_hw_reset(te);
 	} else if (!strcmp(cmd, "enable")) {
-		u32 en, glb, aqm;
+		u32 en;
 
 		if (ntok != 1 || kstrtou32(tok[0], 0, &en) || en > 1)
 			return -EINVAL;
 		spin_lock_irqsave(&te->lock, flags);
-		glb = pie_read(te, L3TE_TE_GLB_CTRL);
-		aqm = pie_read(te, L3FE_HS_AQM_SET);
 		if (en) {
-			/* Mutual exclusion: PIE sets cm_selection=1 and clears WRED_EN */
-			glb &= ~L3TE_GLB_CTRL_WRED_EN;
-			glb |= L3TE_GLB_CTRL_CM_SEL_PIE;
-			aqm |= L3FE_HS_AQM_SET_EN;
-			aqm &= ~L3FE_HS_AQM_SET_ACT_WRED;
+			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL,
+				   L3TE_GLB_CTRL_WRED_EN,
+				   L3TE_GLB_CTRL_CM_SEL_PIE);
+			rtl_ne_rmw(te->regs, L3FE_HS_AQM_SET,
+				   L3FE_HS_AQM_SET_ACT_WRED,
+				   L3FE_HS_AQM_SET_EN);
 		} else {
-			glb &= ~L3TE_GLB_CTRL_CM_SEL_PIE;
-			aqm &= ~L3FE_HS_AQM_SET_EN;
+			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL,
+				   L3TE_GLB_CTRL_CM_SEL_PIE, 0);
+			rtl_ne_rmw(te->regs, L3FE_HS_AQM_SET,
+				   L3FE_HS_AQM_SET_EN, 0);
 		}
-		pie_write(te, L3FE_HS_AQM_SET, aqm);
-		pie_write(te, L3TE_TE_GLB_CTRL, glb);
 		spin_unlock_irqrestore(&te->lock, flags);
 	} else if (!strcmp(cmd, "port")) {
 		u32 dir, ldpid, en, idx, w, reg, val;
@@ -459,23 +471,22 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 		pie_write(te, L3FE_HS_AQM_INTER, inter);
 		spin_unlock_irqrestore(&te->lock, flags);
 	} else if (!strcmp(cmd, "ecn")) {
-		u32 en, glb, arb;
+		u32 en;
 
 		if (ntok != 1 || kstrtou32(tok[0], 0, &en) || en > 1)
 			return -EINVAL;
 		spin_lock_irqsave(&te->lock, flags);
-		glb = pie_read(te, L3TE_TE_GLB_CTRL);
-		arb = pie_read(te, L3TE_L2FE_ARB_CTRL);
 		if (en) {
-			glb |= L3TE_GLB_CTRL_MARK_ECN_EN |
-			       L3TE_GLB_CTRL_WRED_ECN_EN;
-			arb |= L3TE_L2FE_ARB_CTRL_IP_ECN_EN;
+			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL, 0,
+				   L3TE_GLB_CTRL_MARK_ECN_EN |
+				   L3TE_GLB_CTRL_WRED_ECN_EN);
+			rtl_ne_rmw(te->regs, L3TE_L2FE_ARB_CTRL, 0,
+				   L3TE_L2FE_ARB_CTRL_IP_ECN_EN);
 		} else {
-			glb &= ~(L3TE_GLB_CTRL_MARK_ECN_EN |
-				 L3TE_GLB_CTRL_WRED_ECN_EN);
+			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL,
+				   L3TE_GLB_CTRL_MARK_ECN_EN |
+				   L3TE_GLB_CTRL_WRED_ECN_EN, 0);
 		}
-		pie_write(te, L3TE_TE_GLB_CTRL, glb);
-		pie_write(te, L3TE_L2FE_ARB_CTRL, arb);
 		spin_unlock_irqrestore(&te->lock, flags);
 	} else {
 		return -EINVAL;

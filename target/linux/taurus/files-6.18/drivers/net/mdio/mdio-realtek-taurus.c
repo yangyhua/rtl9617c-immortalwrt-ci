@@ -39,6 +39,8 @@
  */
 #define TAURUS_MDIO_POLL_US		120
 #define TAURUS_MDIO_TIMEOUT_US		50000
+#define TAURUS_MDIO_FRAME_BITS		64U
+#define TAURUS_MDIO_TIMEOUT_FRAMES	3U
 
 #define TAURUS_GPHY_PHY_SHIFT		7
 #define TAURUS_GPHY_REG_SHIFT		2
@@ -51,11 +53,13 @@ struct taurus_mdio {
 	void __iomem *base;
 	void __iomem *gphy;
 	u32 gphy_mask;
+	u32 clk_hz;
 };
 
 static bool taurus_mdio_is_gphy(struct taurus_mdio *mdio, int addr)
 {
-	return mdio->gphy_mask & BIT(addr);
+	return addr >= 0 && addr < PHY_MAX_ADDR &&
+	       (mdio->gphy_mask & BIT(addr));
 }
 
 static void __iomem *taurus_mdio_gphy_reg(struct taurus_mdio *mdio, int addr,
@@ -68,9 +72,13 @@ static void __iomem *taurus_mdio_gphy_reg(struct taurus_mdio *mdio, int addr,
 static int taurus_mdio_xfer(struct taurus_mdio *mdio, u32 cmd, u16 data,
 			    bool read)
 {
-	u32 status;
+	u32 status, timeout_us;
 	int ret;
 
+	timeout_us = max_t(u32, TAURUS_MDIO_TIMEOUT_US,
+			   DIV_ROUND_UP(TAURUS_MDIO_FRAME_BITS *
+					TAURUS_MDIO_TIMEOUT_FRAMES *
+					USEC_PER_SEC, mdio->clk_hz));
 	writel(TAURUS_MDIO_CTRL_DONE, mdio->base + TAURUS_MDIO_CTRL);
 	writel(cmd, mdio->base + TAURUS_MDIO_ADDR);
 	if (!read)
@@ -78,7 +86,7 @@ static int taurus_mdio_xfer(struct taurus_mdio *mdio, u32 cmd, u16 data,
 	writel(TAURUS_MDIO_CTRL_START, mdio->base + TAURUS_MDIO_CTRL);
 	ret = readl_poll_timeout(mdio->base + TAURUS_MDIO_CTRL, status,
 				 status & TAURUS_MDIO_CTRL_DONE,
-				 TAURUS_MDIO_POLL_US, TAURUS_MDIO_TIMEOUT_US);
+				 TAURUS_MDIO_POLL_US, timeout_us);
 	if (ret)
 		return ret;
 	ret = read ? readl(mdio->base + TAURUS_MDIO_RDDATA) & 0xffff : 0;
@@ -89,6 +97,9 @@ static int taurus_mdio_xfer(struct taurus_mdio *mdio, u32 cmd, u16 data,
 static int taurus_mdio_read(struct mii_bus *bus, int addr, int regnum)
 {
 	struct taurus_mdio *mdio = bus->priv;
+
+	if (addr < 0 || addr >= PHY_MAX_ADDR || regnum < 0 || regnum > 0x1f)
+		return -EINVAL;
 
 	if (taurus_mdio_is_gphy(mdio, addr))
 		return readl(taurus_mdio_gphy_reg(mdio, addr, regnum)) & 0xffff;
@@ -101,6 +112,9 @@ static int taurus_mdio_read(struct mii_bus *bus, int addr, int regnum)
 static int taurus_mdio_write(struct mii_bus *bus, int addr, int regnum, u16 val)
 {
 	struct taurus_mdio *mdio = bus->priv;
+
+	if (addr < 0 || addr >= PHY_MAX_ADDR || regnum < 0 || regnum > 0x1f)
+		return -EINVAL;
 
 	if (taurus_mdio_is_gphy(mdio, addr)) {
 		writel(val, taurus_mdio_gphy_reg(mdio, addr, regnum));
@@ -118,6 +132,10 @@ static int taurus_mdio_c45(struct taurus_mdio *mdio, int addr, int devad,
 {
 	u32 cmd;
 	int ret;
+
+	if (addr < 0 || addr >= PHY_MAX_ADDR || devad < 0 || devad > 0x1f ||
+	    regnum < 0 || regnum > 0xffff)
+		return -EINVAL;
 
 	if (taurus_mdio_is_gphy(mdio, addr))
 		return -EOPNOTSUPP;
@@ -175,6 +193,7 @@ static void taurus_mdio_set_clock(struct device *dev, struct taurus_mdio *mdio)
 	usleep_range(1000, 2000);
 
 	actual_hz = TAURUS_MDIO_REF_CLK_HZ / (2U * (pre_scale + 1U));
+	mdio->clk_hz = actual_hz;
 	dev_info(dev, "MDIO clock %u Hz -> %u Hz (prescale %u -> %u, cfg 0x%08x -> 0x%08x)\n",
 		 old_hz, actual_hz, old_pre, pre_scale, old_cfg, new_cfg);
 }
@@ -203,6 +222,7 @@ static int taurus_mdio_probe(struct platform_device *pdev)
 	if (IS_ERR(mdio->gphy))
 		return PTR_ERR(mdio->gphy);
 
+	mdio->clk_hz = TAURUS_MDIO_DEFAULT_FREQ_HZ;
 	taurus_mdio_set_clock(dev, mdio);
 
 	bus->name = "taurus-mdio";

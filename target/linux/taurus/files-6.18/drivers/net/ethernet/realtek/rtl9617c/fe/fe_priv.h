@@ -12,6 +12,7 @@
 #include <linux/rhashtable.h>
 #include <linux/workqueue.h>
 #include <net/flow_offload.h>
+#include <net/net_namespace.h>
 
 #include "rtl9617c_regs.h"
 #include "fe.h"
@@ -96,6 +97,7 @@ struct rtl_fe_acct_dev {
 };
 
 struct rtl_fe_acct_chain {
+	possible_net_t net;
 	u8 count;
 	struct rtl_fe_acct_dev devs[FE_ACCT_MAX_DEVS];
 };
@@ -315,7 +317,6 @@ struct rtl_fe {
 	bool enabled;
 	bool prepared;
 	bool napt6_active;
-	bool dual_hdr_active;
 	bool lan_deepq;
 	bool mirror_enabled;
 	bool mirror_selective;
@@ -340,6 +341,7 @@ struct rtl_fe {
 	u32 lpb3_saved[RTL_FE_LPB_WORDS];
 	u32 dual_dos_saved;
 	u32 l2tp_sport_saved;
+	u32 l2tm_es_ctrl_saved;
 	u16 l2tp_alt_sport;
 	unsigned int l2tp_alt_refs;
 	struct rtl_fe_mac source_macs[FE_SOURCE_MACS];
@@ -404,6 +406,7 @@ static inline bool rtl_fe_use_deep_queue(const struct rtl_fe *fe,
 }
 
 struct rtl_fe_port *rtl_fe_port_find(struct rtl_fe *fe, struct net_device *netdev);
+struct rtl_fe_flow *rtl_fe_flow_find(struct rtl_fe *fe, unsigned long cookie);
 int rtl_fe_vlan_tpid(__be16 protocol);
 int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
 		   unsigned long cookie, struct rtl_fe_flow **out);

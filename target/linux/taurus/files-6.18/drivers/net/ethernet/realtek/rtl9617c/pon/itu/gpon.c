@@ -398,7 +398,7 @@ int rtl_pon_gpon_prepare_locked(struct rtl9617c_pon *pon)
 	/* GPON owns ANI+GPON; XGTC stays in reset. SerDes was configured first. */
 	writel(0, pon->gpon_control);
 	msleep(1);
-	rtl_pon_ctrl_update(pon, 0x3ff, 0x30e);
+	rtl_pon_ctrl_update(pon, RTL_PON_CTRL_MASK, 0x30e);
 	writel(3, pon->gpon_control);
 	msleep(1);
 	rtl_gpon_active(&io, false);

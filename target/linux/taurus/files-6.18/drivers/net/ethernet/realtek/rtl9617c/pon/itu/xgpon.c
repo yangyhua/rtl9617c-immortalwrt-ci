@@ -81,10 +81,10 @@ int rtl_pon_xgpon_prepare_locked(struct rtl9617c_pon *pon)
 	pon->xgpon_auto_recover_retries = 0;
 	memset(pon->xgpon_restore_tcont, 0, sizeof(pon->xgpon_restore_tcont));
 	/* Full initialization uses aal_xgpon_init timing, not the warm-reset path. */
-	rtl_pon_ctrl_update(pon, 0x3ff, 0x00e);
+	rtl_pon_ctrl_update(pon, RTL_PON_CTRL_MASK, 0x00e);
 	writel(0x300, pon->gpon_control);
 	msleep(100);
-	rtl_pon_ctrl_update(pon, 0x3ff, 0x30e);
+	rtl_pon_ctrl_update(pon, RTL_PON_CTRL_MASK, 0x30e);
 	writel(0x307, pon->gpon_control);
 	msleep(100);
 	writel(symmetric ? 0x305 : 0x205, pon->gpon_control);
@@ -134,18 +134,15 @@ void rtl_pon_xgpon_stop_locked(struct rtl9617c_pon *pon)
 		pon->xgpon_watchdog_armed = false;
 		pon->xgpon_watchdog_busy = 0;
 		pon->xgpon_rogue_pending = false;
+		pon->xgpon_rogue_last = 0;
+		pon->xgpon_rogue_seen = false;
 		rtl_pon_itu_paths_invalidate(pon, pon->mode);
 		pon->xgpon_enabled = false;
 		pon->itu_line_epoch++;
 		pon->xgpon_omcc_ready = false;
 		pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
 		pon->xgpon_omcc_id = 0;
-		pon->xgpon_key_valid = 0;
-		pon->xgpon_key_state = 0;
-		pon->omci_master_key_valid = false;
-		spin_lock_bh(&pon->omci_key_lock);
-		pon->xgpon_key_ready = false;
-		spin_unlock_bh(&pon->omci_key_lock);
+		rtl_pon_clear_keys(pon);
 		if (rtl_pon_xgtc_mac_ready(pon)) {
 			rtl_pon_update(pon->mac + RTL_XGTC_4124, 3, 0);
 			rtl_pon_update(pon->mac + RTL_XGTC_4128, 3, 0);
@@ -202,6 +199,8 @@ int rtl_pon_xgpon_activation_locked(struct rtl9617c_pon *pon, bool enable)
 	pon->xgpon_health_at = jiffies + HZ;
 	pon->xgpon_watchdog_armed = false;
 	pon->xgpon_watchdog_busy = 0;
+	pon->xgpon_rogue_last = 0;
+	pon->xgpon_rogue_seen = false;
 	writel(readl(pon->mac + RTL_XGTC_4D1C), pon->mac + RTL_XGTC_4D1C);
 	writel(readl(pon->mac + RTL_XGTC_4AA4), pon->mac + RTL_XGTC_4AA4);
 	writel(readl(pon->mac + RTL_XGTC_4118), pon->mac + RTL_XGTC_4118);
@@ -242,22 +241,43 @@ unlock:
 
 void rtl_pon_xgpon_optical_irq(struct rtl9617c_pon *pon, u32 events)
 {
-	u32 now, elapsed;
+	unsigned long now = jiffies;
+	u32 elapsed = 0;
+	bool recent;
 
 	pon_event_at(pon, PON_EV_IRQ, 0, 3, events, pon->xgpon_irq_count);
 
 	lockdep_assert_held(&pon->lock);
+	if (pon->xgpon_recovery_phase) {
+		rtl_pon_update(pon->optical_control, BIT(1), 0);
+		rtl_pon_update(pon->optical_control, BIT(1), BIT(1));
+		return;
+	}
 	if (!pon->xgpon_enabled || (events & BIT(0)) || !(events & (BIT(8) | BIT(9)))) {
 		pon_event_at(pon, PON_EV_IRQ, 2, 3, events, pon->xgpon_irq_count);
 		return;
 	}
-	now = jiffies_to_msecs(jiffies);
-	elapsed = now - pon->xgpon_rogue_last_ms;
-	pon->xgpon_rogue_last_ms = now;
-	if (elapsed < 1000) {
+	recent = pon->xgpon_rogue_seen && time_before(now, pon->xgpon_rogue_last + HZ);
+	if (pon->xgpon_rogue_seen)
+		elapsed = jiffies_to_msecs(now - pon->xgpon_rogue_last);
+	pon->xgpon_rogue_last = now;
+	pon->xgpon_rogue_seen = true;
+	if (recent) {
 		pon->xgpon_rogue_count[events & BIT(8) ? 1 : 0]++;
 		gpiod_set_value_cansleep(pon->tx_disable, 1);
 		pon->xgpon_rogue_pending = true;
+		pon->xgpon_restore_pending = false;
+		pon->itu_line_epoch++;
+		pon->xgpon_omcc_ready = false;
+		pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
+		pon->xgpon_omcc_id = 0;
+		rtl_pon_dying_gasp_stop(pon);
+		rtl_pon_clear_keys(pon);
+		if (pon->itu_paths_ready)
+			rtl_pon_itu_paths_invalidate(pon, pon->mode);
+		pon->xgpon_last_state = 5;
+		if (pon->omci_device)
+			netif_carrier_off(pon->omci_device);
 		dev_err(pon->dev, "XGTC optical rogue events=%08x interval_ms=%u; forcing O7\n", events, elapsed);
 		mod_delayed_work(system_wq, &pon->xgpon_health_work, 0);
 	}
@@ -300,6 +320,8 @@ void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon)
 	int ret = 0;
 
 	lockdep_assert_held(&pon->lock);
+	if (pon->xgpon_recovery_phase)
+		return;
 	pon_event_at(pon, PON_EV_IRQ, 0, 2, 0, pon->xgpon_irq_count);
 	global = readl(pon->mac + RTL_XGTC_4008);
 	act = readl(pon->mac + RTL_XGTC_4D1C) & readl(pon->mac + RTL_XGTC_4D20);
@@ -336,12 +358,7 @@ void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon)
 		pon->xgpon_aes = (struct rtl_xgpon_omcc_aes){};
 		if (pon->itu_paths_ready)
 			rtl_pon_itu_paths_invalidate(pon, pon->mode);
-		pon->omci_master_key_valid = false;
-		pon->xgpon_key_valid = 0;
-		pon->xgpon_key_state = 0;
-		spin_lock_bh(&pon->omci_key_lock);
-		pon->xgpon_key_ready = false;
-		spin_unlock_bh(&pon->omci_key_lock);
+		rtl_pon_clear_keys(pon);
 		rtl_pon_update(pon->mac + RTL_XGTC_4E00, BIT(6), BIT(6));
 		rtl_pon_update(pon->mac + RTL_XGTC_4124, 3, 0);
 		rtl_pon_update(pon->mac + RTL_XGTC_4128, 3, 0);
@@ -389,7 +406,7 @@ void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon)
 		if (ret)
 			pon->xgpon_activation_error = ret;
 	}
-	if (state == 3) {
+	if (state == 3 && !pon->xgpon_rogue_pending) {
 		rtl_pon_update(pon->mac + RTL_XGTC_4110, GENMASK(30, 17), 12000U << 17);
 		/* Match stock __xgpn_active_deactive_proc on O4->O5: program
 		 * both US and DS OMCC XGEMs 0..7 for the active ONU-ID. */
@@ -439,14 +456,16 @@ void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon)
 			dev_err(pon->dev, "XGTC OMCC AES mode update failed: %d\n", ret);
 		}
 	}
-	if (pon->xgpon_omcc_ready && state == 3 && pon->xgpon_key_ready)
+	if (pon->xgpon_omcc_ready && state == 3 && pon->xgpon_key_ready &&
+	    !pon->xgpon_rogue_pending)
 		netif_carrier_on(pon->omci_device);
 	else
 		netif_carrier_off(pon->omci_device);
-	if (pon->xgpon_omcc_ready && state == 3 && pon->xgpon_key_ready)
-		rtl_pon_dying_gasp_prepare(pon);
-	else if (state != 3 && state != 4)
+	if (!(pon->xgpon_omcc_ready && pon->xgpon_key_ready &&
+	      (state == 3 || state == 4) && !pon->xgpon_rogue_pending))
 		rtl_pon_dying_gasp_stop(pon);
+	else if (state == 3 && !pon->xgpon_rogue_pending)
+		rtl_pon_dying_gasp_prepare(pon);
 	/* O6 retains business state together with the OMCC and session keys. */
 	if (pon->itu_paths_ready && (!pon->xgpon_omcc_ready || !pon->xgpon_key_ready ||
 	    (state != 3 && state != 4)))

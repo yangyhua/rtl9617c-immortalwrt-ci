@@ -15,14 +15,13 @@
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/mdio.h>
-#include <linux/mfd/syscon.h>
 #include <linux/mii.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/phy.h>
-#include <linux/regmap.h>
+#include <linux/soc/realtek/taurus-soc.h>
 #include <linux/unaligned.h>
 
 #include "rtl9617c_gphy_patches.h"
@@ -33,7 +32,6 @@
 #define RTL9617C_SRAM_ADDR		0x1b
 #define RTL9617C_SRAM_DATA		0x1c
 
-#define RTL9617C_GLOBAL_JTAG_ID_PHYS	0xf4320000ULL
 #define RTL9617C_WRAP_GPHY_PHYS		0xf4700000ULL
 #define RTL9617C_WRAP_GPHY_CTRL12_OFF	0x30
 #define RTL9617C_WRAP_OCP_TIMEOUT_MAX	GENMASK(31, 24)
@@ -151,6 +149,9 @@ static int rtl9617c_gphy_write_mmd(struct phy_device *phydev, int devnum,
 {
 	u16 vnd2_reg;
 
+	if (devnum == MDIO_MMD_PCS && regnum == MDIO_PCS_EEE_ABLE)
+		return -EOPNOTSUPP;
+
 	if (rtl9617c_gphy_map_vnd2_mmd(devnum, regnum, &vnd2_reg))
 		return -EOPNOTSUPP;
 
@@ -244,6 +245,19 @@ out:
 	mutex_unlock(&bus->mdio_lock);
 
 	return ret;
+}
+
+static void rtl9617c_gphy_bus_write_sram_pair(struct mii_bus *bus, u8 addr,
+					      u16 page, u16 addr_reg,
+					      u16 sram_addr, u16 data_reg,
+					      u16 data)
+{
+	mutex_lock(&bus->mdio_lock);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, page);
+	__mdiobus_write(bus, addr, addr_reg, sram_addr);
+	__mdiobus_write(bus, addr, data_reg, data);
+	__mdiobus_write(bus, addr, RTL9617C_PAGE_SELECT, 0);
+	mutex_unlock(&bus->mdio_lock);
 }
 
 static void rtl9617c_gphy_bus_write_sram(struct mii_bus *bus, u8 addr,
@@ -373,26 +387,6 @@ static int rtl9617c_load_efuse_once(struct phy_device *phydev)
 	phydev_info(phydev, "GPHY OTP calibration enabled (param=0x%08x)\n",
 		    rtl9617c_gphy_efuse_data.param);
 	return 0;
-}
-
-static bool rtl9617c_is_rev_a(void)
-{
-	struct regmap *glb;
-	void __iomem *jtag;
-	u32 id = 0;
-
-	glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
-	if (!IS_ERR(glb) && regmap_read(glb, 0, &id) == 0)
-		return ((id >> 28) & 0xfU) == 0U;
-
-	jtag = ioremap(RTL9617C_GLOBAL_JTAG_ID_PHYS, 4);
-	if (!jtag)
-		return false;
-
-	id = readl(jtag);
-	iounmap(jtag);
-
-	return ((id >> 28) & 0xfU) == 0U;
 }
 
 static void rtl9617c_gphy_bus_apply_efuse(struct mii_bus *bus, u8 addr,
@@ -541,7 +535,7 @@ rtl9617c_gphy_apply_voltage_patch(struct phy_device *phydev,
 }
 
 static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
-					     const u8 addrs[4])
+					     const u8 addrs[4], bool rev_a)
 {
 	const struct rtl9617c_gphy_patch_entry *tbl;
 	struct mii_bus *bus = phydev->mdio.bus;
@@ -549,7 +543,6 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	unsigned int vpatched = 0;
 	unsigned int len, i;
 	u32 wrap12, wrap13;
-	bool rev_a;
 
 	if (rtl9617c_gphy_patched)
 		return;
@@ -581,7 +574,6 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	for (i = 0; i < 4; i++)
 		rtl9617c_gphy_bus_apply_efuse(bus, addrs[i], i);
 
-	rev_a = rtl9617c_is_rev_a();
 	tbl = rev_a ? rtl9617c_gphy_patch_rev_a : rtl9617c_gphy_patch_rev_b;
 	len = rev_a ? ARRAY_SIZE(rtl9617c_gphy_patch_rev_a) :
 		      ARRAY_SIZE(rtl9617c_gphy_patch_rev_b);
@@ -589,6 +581,18 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 	for (i = 0; i < len; i++) {
 		unsigned int idx = clamp_t(unsigned int, tbl[i].port, 1U, 4U) - 1U;
 
+		if (i + 1 < len && tbl[i].port == tbl[i + 1].port &&
+		    tbl[i].page == 0x0a43 && tbl[i].reg == 27 &&
+		    tbl[i + 1].page == 0x0a43 && tbl[i + 1].reg == 28) {
+			rtl9617c_gphy_bus_write_sram_pair(bus, addrs[idx],
+							  tbl[i].page,
+							  tbl[i].reg,
+							  tbl[i].val,
+							  tbl[i + 1].reg,
+							  tbl[i + 1].val);
+			i++;
+			continue;
+		}
 		rtl9617c_gphy_bus_write_paged(bus, addrs[idx], tbl[i].page,
 					      tbl[i].reg, tbl[i].val);
 	}
@@ -625,17 +629,25 @@ static void rtl9617c_gphy_apply_global_patch(struct phy_device *phydev,
 
 static int rtl9617c_gphy_config_init(struct phy_device *phydev)
 {
+	struct taurus_soc_data soc;
 	u8 addrs[4] = { };
+	bool rev_a;
 	int ret;
 
 	mutex_lock(&rtl9617c_gphy_patch_lock);
+	ret = taurus_soc_data_get(&soc);
+	if (ret) {
+		mutex_unlock(&rtl9617c_gphy_patch_lock);
+		return -EPROBE_DEFER;
+	}
+	rev_a = soc.chip_revision == 'A';
 	ret = rtl9617c_load_efuse_once(phydev);
 	if (ret) {
 		mutex_unlock(&rtl9617c_gphy_patch_lock);
 		return ret;
 	}
 	rtl9617c_gphy_discover_addrs(phydev, addrs);
-	rtl9617c_gphy_apply_global_patch(phydev, addrs);
+	rtl9617c_gphy_apply_global_patch(phydev, addrs, rev_a);
 	mutex_unlock(&rtl9617c_gphy_patch_lock);
 
 	/* Ensure BMCR power-down is cleared and leave page 0x0d04 DT LEDs alone */

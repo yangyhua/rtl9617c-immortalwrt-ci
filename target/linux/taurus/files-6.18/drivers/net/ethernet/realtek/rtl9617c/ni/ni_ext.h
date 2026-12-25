@@ -26,6 +26,7 @@ void rtl_ni_get_stats64(struct net_device *dev,
 			struct rtnl_link_stats64 *stats);
 
 /* Flow Control & EEE helpers (implemented in ni_qos.c) */
+unsigned int rtl_ni_dma_tx_needed(void);
 void rtl_ni_fc_ext_init(struct rtl9617c_ni *ni);
 void rtl_ni_port_fc_ext_set(struct rtl9617c_ni_port *port, bool tx_pause,
 			    bool rx_pause);
@@ -58,6 +59,8 @@ int rtl_ni_ptp_hwtstamp_set(struct net_device *dev,
 			    struct netlink_ext_ack *extack);
 struct sk_buff *rtl_ni_ptp_tx_prepare(struct rtl9617c_ni_port *port,
 				      struct sk_buff *skb);
+void rtl_ni_ptp_tx_cancel(struct rtl9617c_ni_port *port,
+			  struct sk_buff *ts_skb);
 void rtl_ni_ptp_tx_commit(struct rtl9617c_ni_port *port,
 			  struct sk_buff *ts_skb);
 int rtl_ni_ptp_read_rx_latch(struct rtl9617c_ni_port *port, u64 *ns_out);

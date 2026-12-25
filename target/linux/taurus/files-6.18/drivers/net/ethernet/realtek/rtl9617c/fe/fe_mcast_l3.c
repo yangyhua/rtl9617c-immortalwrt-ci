@@ -103,6 +103,15 @@ struct rtl_fe_mcast_l3_ev {
 	u16 vif_flags;
 	int ifindex;
 	struct mr_mfc *mfc;
+	u16 parent_vif;
+	u16 minvif;
+	u16 maxvif;
+	u8 ttls[MAXVIFS];
+	__be32 src4;
+	__be32 dst4;
+	struct in6_addr src6;
+	struct in6_addr dst6;
+	bool valid;
 };
 
 struct rtl_fe_mcast_l3_pkt {
@@ -284,42 +293,50 @@ rtl_fe_mcast_l3_vif_find(struct rtl_fe_mcast_l3 *l3, u8 family, u32 tb_id,
 	return NULL;
 }
 
-static struct rtl_fe_mcast_l3_vif *
-rtl_fe_mcast_l3_vif_by_ifindex(struct rtl_fe_mcast_l3 *l3, u8 family, u32 tb_id,
-			       int ifindex)
+static bool rtl_fe_mcast_l3_snapshot_mfc(struct rtl_fe_mcast_l3_ev *ev,
+					 u8 family, struct mr_mfc *mfc)
 {
-	struct rtl_fe_mcast_l3_vif *vif;
+	bool wild = false;
 
-	list_for_each_entry(vif, &l3->vifs, list) {
-		if (vif->family == family && vif->tb_id == tb_id &&
-		    vif->ifindex == ifindex)
-			return vif;
-	}
-	return NULL;
-}
-
-static void rtl_fe_mcast_l3_route_copy_mfc(struct rtl_fe_mcast_l3_route *r,
-					   u8 family, struct mr_mfc *mfc)
-{
-	r->parent_vif = mfc->mfc_parent;
-	r->minvif = mfc->mfc_un.res.minvif;
-	r->maxvif = min_t(int, mfc->mfc_un.res.maxvif, MAXVIFS);
-	memcpy(r->ttls, mfc->mfc_un.res.ttls, sizeof(r->ttls));
+	if (mfc->mfc_un.res.minvif < 0 || mfc->mfc_un.res.maxvif < 0)
+		return false;
+	ev->parent_vif = mfc->mfc_parent;
+	ev->minvif = min_t(int, mfc->mfc_un.res.minvif, MAXVIFS);
+	ev->maxvif = min_t(int, mfc->mfc_un.res.maxvif, MAXVIFS);
+	memcpy(ev->ttls, mfc->mfc_un.res.ttls, sizeof(ev->ttls));
 	if (family == RTNL_FAMILY_IPMR) {
 #ifdef CONFIG_IP_MROUTE
 		struct mfc_cache *c = (struct mfc_cache *)mfc;
 
-		r->src4 = c->mfc_origin;
-		r->dst4 = c->mfc_mcastgrp;
+		ev->src4 = c->mfc_origin;
+		ev->dst4 = c->mfc_mcastgrp;
+		wild = ev->src4 == htonl(INADDR_ANY);
 #endif
 	} else {
 #ifdef CONFIG_IPV6_MROUTE
 		struct mfc6_cache *c6 = (struct mfc6_cache *)mfc;
 
-		r->src6 = c6->mf6c_origin;
-		r->dst6 = c6->mf6c_mcastgrp;
+		ev->src6 = c6->mf6c_origin;
+		ev->dst6 = c6->mf6c_mcastgrp;
+		wild = ipv6_addr_any(&ev->src6);
 #endif
 	}
+	if (!wild && ev->parent_vif == ALL_VIFS)
+		return false;
+	return true;
+}
+
+static void rtl_fe_mcast_l3_route_apply_mfc(struct rtl_fe_mcast_l3_route *r,
+					    const struct rtl_fe_mcast_l3_ev *ev)
+{
+	r->parent_vif = ev->parent_vif;
+	r->minvif = ev->minvif;
+	r->maxvif = ev->maxvif;
+	memcpy(r->ttls, ev->ttls, sizeof(r->ttls));
+	r->src4 = ev->src4;
+	r->dst4 = ev->dst4;
+	r->src6 = ev->src6;
+	r->dst6 = ev->dst6;
 }
 
 static struct rtl_fe_mcast_l3_route *
@@ -352,6 +369,16 @@ static void rtl_fe_mcast_l3_detach_route_flows(struct rtl_fe *fe,
 	}
 	r->offload_flows = 0;
 	r->mfc->mfc_flags &= ~MFC_OFFLOAD;
+}
+
+static void rtl_fe_mcast_l3_route_delete(struct rtl_fe_mcast_l3 *l3,
+					 struct rtl_fe_mcast_l3_route *r)
+{
+	rtl_fe_mcast_l3_detach_route_flows(l3->fe, r);
+	list_del(&r->list);
+	atomic_dec(&l3->route_count);
+	mr_cache_put(r->mfc);
+	kfree(r);
 }
 
 static void rtl_fe_mcast_l3_process_event(struct rtl_fe_mcast_l3 *l3,
@@ -393,22 +420,27 @@ static void rtl_fe_mcast_l3_process_event(struct rtl_fe_mcast_l3 *l3,
 			break;
 		r = rtl_fe_mcast_l3_route_find_mfc(l3, ev->family, ev->tb_id,
 						   ev->mfc);
+		if (!ev->valid) {
+			if (r)
+				rtl_fe_mcast_l3_route_delete(l3, r);
+			break;
+		}
 		if (r) {
-			rtl_fe_mcast_l3_route_copy_mfc(r, ev->family, ev->mfc);
+			rtl_fe_mcast_l3_route_apply_mfc(r, ev);
 			mr_cache_put(ev->mfc);
 			ev->mfc = NULL;
-		} else {
-			r = kzalloc(sizeof(*r), GFP_KERNEL);
-			if (!r)
-				break;
-			r->family = ev->family;
-			r->tb_id = ev->tb_id;
-			r->mfc = ev->mfc;
-			ev->mfc = NULL; /* ownership transferred to route */
-			rtl_fe_mcast_l3_route_copy_mfc(r, ev->family, r->mfc);
-			list_add_tail(&r->list, &l3->routes);
-			atomic_inc(&l3->route_count);
+			break;
 		}
+		r = kzalloc(sizeof(*r), GFP_KERNEL);
+		if (!r)
+			break;
+		r->family = ev->family;
+		r->tb_id = ev->tb_id;
+		r->mfc = ev->mfc;
+		ev->mfc = NULL; /* ownership transferred to route */
+		rtl_fe_mcast_l3_route_apply_mfc(r, ev);
+		list_add_tail(&r->list, &l3->routes);
+		atomic_inc(&l3->route_count);
 		break;
 
 	case FIB_EVENT_ENTRY_DEL:
@@ -416,13 +448,8 @@ static void rtl_fe_mcast_l3_process_event(struct rtl_fe_mcast_l3 *l3,
 			break;
 		r = rtl_fe_mcast_l3_route_find_mfc(l3, ev->family, ev->tb_id,
 						   ev->mfc);
-		if (r) {
-			rtl_fe_mcast_l3_detach_route_flows(l3->fe, r);
-			list_del(&r->list);
-			atomic_dec(&l3->route_count);
-			mr_cache_put(r->mfc);
-			kfree(r);
-		}
+		if (r)
+			rtl_fe_mcast_l3_route_delete(l3, r);
 		break;
 	}
 
@@ -431,15 +458,51 @@ static void rtl_fe_mcast_l3_process_event(struct rtl_fe_mcast_l3 *l3,
 	kfree(ev);
 }
 
+static bool rtl_fe_mcast_l3_in_vif_match(struct rtl_fe_mcast_l3 *l3,
+					 const struct rtl_fe_mcast_l3_route *r,
+					 int in_ifindex)
+{
+	struct rtl_fe_mcast_l3_vif *in_vif;
+
+	if (r->parent_vif == ALL_VIFS)
+		return true;
+	in_vif = rtl_fe_mcast_l3_vif_find(l3, r->family, r->tb_id,
+					  r->parent_vif);
+	return in_vif && in_vif->ifindex == in_ifindex;
+}
+
+static int rtl_fe_mcast_l3_addr_match(const struct rtl_fe_mcast_l3_route *r,
+				      u8 family, __be32 src4, __be32 dst4,
+				      const struct in6_addr *src6,
+				      const struct in6_addr *dst6)
+{
+	if (family == RTNL_FAMILY_IPMR) {
+		if (r->dst4 != dst4)
+			return 0;
+		if (r->src4 == src4)
+			return 2;
+		if (r->src4 == htonl(INADDR_ANY))
+			return 1;
+		return 0;
+	}
+	if (!ipv6_addr_equal(&r->dst6, dst6))
+		return 0;
+	if (ipv6_addr_equal(&r->src6, src6))
+		return 2;
+	if (ipv6_addr_any(&r->src6))
+		return 1;
+	return 0;
+}
+
 static struct rtl_fe_mcast_l3_route *
 rtl_fe_mcast_l3_match_route(struct rtl_fe_mcast_l3 *l3,
 			    const struct rtl_fe_mcast_l3_pkt *pkt)
 {
 	struct rtl_fe_mcast_l3_route *r, *wild = NULL;
-	struct rtl_fe_mcast_l3_vif *in_vif;
 	__be32 src4 = htonl(pkt->src[3]), dst4 = htonl(pkt->dst[3]);
 	struct in6_addr src6, dst6;
 	unsigned int i;
+	int match;
 
 	if (pkt->family == RTNL_FAMILY_IP6MR) {
 		for (i = 0; i < 4; i++) {
@@ -451,41 +514,15 @@ rtl_fe_mcast_l3_match_route(struct rtl_fe_mcast_l3 *l3,
 	list_for_each_entry(r, &l3->routes, list) {
 		if (r->family != pkt->family)
 			continue;
-		if (pkt->family == RTNL_FAMILY_IPMR) {
-			if (r->dst4 != dst4)
-				continue;
-			if (r->src4 == src4) {
-				in_vif = rtl_fe_mcast_l3_vif_find(l3, r->family,
-								  r->tb_id,
-								  r->parent_vif);
-				if (in_vif && in_vif->ifindex == pkt->in_ifindex)
-					return r;
-			} else if (r->src4 == htonl(INADDR_ANY) && !wild) {
-				in_vif = rtl_fe_mcast_l3_vif_by_ifindex(l3,
-									r->family,
-									r->tb_id,
-									pkt->in_ifindex);
-				if (in_vif)
-					wild = r;
-			}
-		} else {
-			if (!ipv6_addr_equal(&r->dst6, &dst6))
-				continue;
-			if (ipv6_addr_equal(&r->src6, &src6)) {
-				in_vif = rtl_fe_mcast_l3_vif_find(l3, r->family,
-								  r->tb_id,
-								  r->parent_vif);
-				if (in_vif && in_vif->ifindex == pkt->in_ifindex)
-					return r;
-			} else if (ipv6_addr_any(&r->src6) && !wild) {
-				in_vif = rtl_fe_mcast_l3_vif_by_ifindex(l3,
-									r->family,
-									r->tb_id,
-									pkt->in_ifindex);
-				if (in_vif)
-					wild = r;
-			}
-		}
+		match = rtl_fe_mcast_l3_addr_match(r, pkt->family, src4, dst4,
+						   &src6, &dst6);
+		if (!match || (match == 1 && wild))
+			continue;
+		if (!rtl_fe_mcast_l3_in_vif_match(l3, r, pkt->in_ifindex))
+			continue;
+		if (match == 2)
+			return r;
+		wild = r;
 	}
 	return wild;
 }
@@ -522,9 +559,14 @@ static bool rtl_fe_mcast_l3_resolve_bridge(struct rtl_fe *fe,
 		struct rtl_fe_port *p;
 		u8 lcnt = 0;
 
-		if (!netif_running(lower) || !netif_carrier_ok(lower) ||
-		    br_port_get_stp_state(lower) != BR_STATE_FORWARDING)
+		if (!netif_running(lower) || !netif_carrier_ok(lower))
 			continue;
+		rcu_read_lock();
+		if (br_port_get_stp_state(lower) != BR_STATE_FORWARDING) {
+			rcu_read_unlock();
+			continue;
+		}
+		rcu_read_unlock();
 
 		real = rtl_fe_mcast_l3_unwrap_vlans(lower, lv, &lcnt);
 		p = real ? rtl_fe_port_find(fe, real) : NULL;
@@ -753,6 +795,8 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	ether_addr_copy(data.destination, pkt->dmac);
 	data.mtu = eg.mtu;
 	data.ethernet_bytes = ETH_HLEN + VLAN_HLEN * eg.vlan_cnt;
+	write_pnet(&data.in_acct.net, dev_net(in_dev));
+	write_pnet(&data.out_acct.net, dev_net(eg.out_dev));
 	if (in_dev != in_real) {
 		data.in_acct.count = 1;
 		data.in_acct.devs[0].ifindex = in_dev->ifindex;
@@ -829,6 +873,14 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	flow->mcast_mcgid = mcgid;
 	flow->mcast_hw_index = hw_index;
 	flow->mcast_l3_meta = meta;
+	if (flow->counted) {
+		u32 words[RTL_FE_COUNTER_WORDS];
+
+		if (!rtl_fe_counter_read(fe, flow->counter, words)) {
+			flow->bytes = ((u64)words[1] << 32) | words[0];
+			flow->packets = words[2] + words[3];
+		}
+	}
 	list_add_tail(&flow->mcast_l3_list, &fe->mcast_l3_flows);
 
 	r->offload_flows++;
@@ -964,6 +1016,7 @@ static void rtl_fe_mcast_l3_work(struct work_struct *work)
 	bool flush = atomic_xchg(&l3->flush, 0);
 	unsigned int budget = FE_MCAST_L3_PENDING;
 	struct rtl_fe_flow *flow, *next;
+	struct rtl_fe_mcast_l3_route *r;
 	LIST_HEAD(local_ev);
 	struct rtl_fe_mcast_l3_ev *ev, *ev_next;
 	bool active = false;
@@ -983,6 +1036,11 @@ static void rtl_fe_mcast_l3_work(struct work_struct *work)
 	list_for_each_entry_safe(flow, next, &fe->mcast_l3_flows,
 				 mcast_l3_list) {
 		rtl_fe_mcast_l3_reconcile(l3, flow, flush);
+	}
+	list_for_each_entry(r, &l3->routes, list) {
+		if (!r->offload_flows &&
+		    (r->mfc->mfc_flags & MFC_OFFLOAD))
+			r->mfc->mfc_flags &= ~MFC_OFFLOAD;
 	}
 
 	while (budget--) {
@@ -1093,9 +1151,11 @@ static unsigned int rtl_fe_mcast_l3_hook_v4(void *priv, struct sk_buff *skb,
 
 	ext = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
 	if (ext && ext->pon_gem) {
+		if (ext->tags > 2)
+			return NF_ACCEPT;
 		pkt.pon_gem = ext->pon_gem;
 		pkt.pon_generation = ext->pon_generation;
-		pkt.pon_tags = min_t(u8, ext->tags, 2);
+		pkt.pon_tags = ext->tags;
 		memcpy(pkt.pon_tag, ext->tag, sizeof(pkt.pon_tag));
 	}
 
@@ -1146,9 +1206,11 @@ static unsigned int rtl_fe_mcast_l3_hook_v6(void *priv, struct sk_buff *skb,
 
 	ext = skb_ext_find(skb, SKB_EXT_RTL9617C_BRIDGE);
 	if (ext && ext->pon_gem) {
+		if (ext->tags > 2)
+			return NF_ACCEPT;
 		pkt.pon_gem = ext->pon_gem;
 		pkt.pon_generation = ext->pon_generation;
-		pkt.pon_tags = min_t(u8, ext->tags, 2);
+		pkt.pon_tags = ext->tags;
 		memcpy(pkt.pon_tag, ext->tag, sizeof(pkt.pon_tag));
 	}
 
@@ -1205,6 +1267,14 @@ static int rtl_fe_mcast_l3_fib_event(struct notifier_block *nb,
 		ev->tb_id = men->tb_id;
 		ev->mfc = men->mfc;
 		mr_cache_hold(ev->mfc);
+		if (event == FIB_EVENT_ENTRY_ADD ||
+		    event == FIB_EVENT_ENTRY_REPLACE) {
+			rcu_read_lock();
+			ev->valid = rtl_fe_mcast_l3_snapshot_mfc(ev,
+								info->family,
+								ev->mfc);
+			rcu_read_unlock();
+		}
 	}
 
 	spin_lock_bh(&l3->ev_lock);
@@ -1214,12 +1284,23 @@ static int rtl_fe_mcast_l3_fib_event(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void rtl_fe_mcast_l3_invalidate_l3(struct rtl_fe_mcast_l3 *l3,
+					  bool flush)
+{
+	if (!l3 || READ_ONCE(l3->stopping))
+		return;
+	atomic_inc(&l3->epoch);
+	if (flush)
+		atomic_set(&l3->flush, 1);
+	mod_delayed_work(system_wq, &l3->work, 0);
+}
+
 static void rtl_fe_mcast_l3_fib_aborted(struct notifier_block *nb)
 {
 	struct rtl_fe_mcast_l3 *l3 = container_of(nb, struct rtl_fe_mcast_l3,
 						  fib_nb);
 
-	rtl_fe_mcast_l3_invalidate(l3->fe, true);
+	rtl_fe_mcast_l3_invalidate_l3(l3, true);
 }
 
 static int rtl_fe_mcast_l3_netdev_event(struct notifier_block *nb,
@@ -1238,7 +1319,8 @@ static int rtl_fe_mcast_l3_netdev_event(struct notifier_block *nb,
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:
 	case NETDEV_UNREGISTER:
-		rtl_fe_mcast_l3_invalidate(l3->fe, event == NETDEV_UNREGISTER);
+		rtl_fe_mcast_l3_invalidate_l3(l3,
+					      event == NETDEV_UNREGISTER);
 		break;
 	}
 	return NOTIFY_DONE;
@@ -1246,17 +1328,9 @@ static int rtl_fe_mcast_l3_netdev_event(struct notifier_block *nb,
 
 void rtl_fe_mcast_l3_invalidate(struct rtl_fe *fe, bool flush)
 {
-	struct rtl_fe_mcast_l3 *l3;
-
 	if (!fe || !fe->mcast_l3)
 		return;
-	l3 = fe->mcast_l3;
-	if (READ_ONCE(l3->stopping))
-		return;
-	atomic_inc(&l3->epoch);
-	if (flush)
-		atomic_set(&l3->flush, 1);
-	mod_delayed_work(system_wq, &l3->work, 0);
+	rtl_fe_mcast_l3_invalidate_l3(fe->mcast_l3, flush);
 }
 
 /* Called under fe->lock from rtl_fe_delete(). */
@@ -1273,15 +1347,18 @@ void rtl_fe_mcast_l3_flow_removed(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 		flow->mcast_mcgid = RTL_FE_MCAST_NONE;
 	}
 
-	if (meta) {
-		if (meta->route && meta->route->offload_flows) {
-			if (--meta->route->offload_flows == 0)
-				meta->mfc->mfc_flags &= ~MFC_OFFLOAD;
-		}
-		if (meta->mfc)
-			mr_cache_put(meta->mfc);
-		kfree(meta);
+	if (!meta)
+		return;
+
+	if (meta->route && meta->route->offload_flows) {
+		if (--meta->route->offload_flows == 0 &&
+		    fe->mcast_l3 &&
+		    !READ_ONCE(fe->mcast_l3->stopping))
+			mod_delayed_work(system_wq, &fe->mcast_l3->work, 0);
 	}
+	if (meta->mfc)
+		mr_cache_put(meta->mfc);
+	kfree(meta);
 }
 
 static int rtl_fe_mcast_l3_show(struct seq_file *s, void *unused)
@@ -1363,7 +1440,7 @@ static int rtl_fe_mcast_l3_show(struct seq_file *s, void *unused)
 			   indev ? indev->name : "(gone)",
 			   outdev ? outdev->name : "(gone)",
 			   meta->smac, flow->hash_index, flow->counter,
-			   flow->counted, flow->mcast_mcgid,
+			   flow->hw_counted, flow->mcast_mcgid,
 			   flow->mcast_hw_index, flow->packets, flow->bytes);
 		for (i = 0; i < RTL_FE_MCAST_MASK_BYTES; i++)
 			seq_printf(s, "%02x", meta->ports[i]);
@@ -1382,6 +1459,35 @@ void rtl_fe_mcast_l3_debugfs_init(struct rtl_fe *fe)
 		return;
 	debugfs_create_file("mcast_l3", 0400, fe->debugfs, fe,
 			    &rtl_fe_mcast_l3_fops);
+}
+
+static void rtl_fe_mcast_l3_free_pending(struct rtl_fe_mcast_l3 *l3)
+{
+	struct rtl_fe_mcast_l3_ev *ev, *enext;
+	struct rtl_fe_mcast_l3_route *r, *rnext;
+	struct rtl_fe_mcast_l3_vif *vif, *vnext;
+	LIST_HEAD(local_ev);
+
+	spin_lock_bh(&l3->ev_lock);
+	list_splice_init(&l3->events, &local_ev);
+	spin_unlock_bh(&l3->ev_lock);
+	list_for_each_entry_safe(ev, enext, &local_ev, list) {
+		list_del(&ev->list);
+		if (ev->mfc)
+			mr_cache_put(ev->mfc);
+		kfree(ev);
+	}
+	list_for_each_entry_safe(r, rnext, &l3->routes, list) {
+		list_del(&r->list);
+		if (r->mfc)
+			r->mfc->mfc_flags &= ~MFC_OFFLOAD;
+		mr_cache_put(r->mfc);
+		kfree(r);
+	}
+	list_for_each_entry_safe(vif, vnext, &l3->vifs, list) {
+		list_del(&vif->list);
+		kfree(vif);
+	}
 }
 
 struct rtl_fe_mcast_l3 *rtl_fe_mcast_l3_start(struct rtl_fe *fe)
@@ -1438,6 +1544,11 @@ err_netdev:
 err_nf:
 	nf_unregister_net_hooks(&init_net, l3->hooks, ARRAY_SIZE(l3->hooks));
 err_free:
+	WRITE_ONCE(l3->stopping, true);
+	cancel_delayed_work_sync(&l3->work);
+	rtnl_lock();
+	rtl_fe_mcast_l3_free_pending(l3);
+	rtnl_unlock();
 	kfree(l3);
 	return ERR_PTR(ret);
 }
