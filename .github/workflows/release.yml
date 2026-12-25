@@ -91,6 +91,57 @@ jobs:
           rustup target list --installed
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # ===== PassWall2 官方预编译包（动态最新 tag，按 tag 缓存）=====
+      # 固件为 CONFIG_USE_APK=y（APK 包管理器）；官方 Release 同时发布 ipk 与 apk，
+      # 此处以官方 IPK 为输入提取二进制与 control 元数据，生成 package/ 包目录，再由
+      # OpenWrt 构建系统按 CONFIG_USE_APK=y 重新打包成 APK（二进制与官方 APK 同源一致，
+      # 避免直接解析 APK 的 ADB 二进制格式）。按目标架构 + tag 缓存展开产物，
+      # 相同架构与 tag 零下载零重编，避免把不匹配的预编译架构静默带入固件。
+      # 关键：必须早于 Update and install feeds（其中 ./scripts/feeds install -a 会
+      # 扫描 package/ 生成 tmp/.config-package.in）；若晚于它，新增包目录要等后续
+      # defconfig 时才扫描，而 Normalize source timestamps 把 mtime 归一到 2000-2002
+      # 会让 scan_unchanged 误判包树未变化并跳过重扫，导致 PassWall2 静默丢包。
+      - name: Resolve PassWall2 latest tag
+        id: pw2tag
+        run: |
+          TAG=$(curl -fsSL --max-time 30 https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall2/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+          echo "PassWall2 latest release: $TAG"
+          echo "pw2_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Restore PassWall2 prebuilt packages
+        id: pw2cache
+        uses: actions/cache/restore@v5
+        with:
+          path: package/passwall2-prebuilt
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
+
+      - name: Expand PassWall2 prebuilt packages
+        if: steps.pw2cache.outputs.cache-hit != 'true'
+        env:
+          PW2_ARCH: ${{ env.PW2_ARCH }}
+        run: python3 .github/scripts/passwall2_prebuilt.py
+
+      - name: Verify PassWall2 prebuilt packages
+        run: |
+          test "$(cat package/passwall2-prebuilt/.arch)" = "$PW2_ARCH" || {
+            echo "::error::PassWall2 缓存架构与目标架构不一致"; exit 1;
+          }
+          for pkg in luci-app-passwall2 luci-i18n-passwall2-zh-cn xray-core sing-box; do
+            test -f "package/passwall2-prebuilt/$pkg/Makefile" || {
+              echo "::error::PassWall2 预编译包缺失：$pkg"; exit 1;
+            }
+          done
+          echo "PassWall2 预编译包就绪：$PW2_ARCH / $(cat package/passwall2-prebuilt/.tag)"
+
+      - name: Save PassWall2 prebuilt packages
+        if: >-
+          success() && steps.pw2cache.outputs.cache-hit != 'true' &&
+          github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: package/passwall2-prebuilt
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
+
       # 必须先于 Compute cache fingerprints：host 缓存 key 纳入 feeds/packages/lang/rust
       # 整树指纹，且本步骤会克隆 feeds 并应用 llvm.download-ci-llvm=false 修补，指纹需覆盖
       # 修补后的真实 rust feed 源码树（不能只看 feeds.conf.default 的 pin）。
@@ -160,53 +211,6 @@ jobs:
           # nlbwmon 后端安装后默认不 enable：首次启动自动启用并拉起，供 MaoFan 仪表盘月度/协议级流量统计使用（不打包 LuCI 前端）
           printf '%s\n' '#!/bin/sh' '[ -x /etc/init.d/nlbwmon ] || exit 0' '/etc/init.d/nlbwmon enable' '/etc/init.d/nlbwmon restart' 'exit 0' > package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
           chmod +x package/base-files/files/etc/uci-defaults/98_nlbwmon-enable
-
-      # ===== PassWall2 官方预编译包（动态最新 tag，按 tag 缓存）=====
-      # 固件为 CONFIG_USE_APK=y（APK 包管理器）；官方 Release 同时发布 ipk 与 apk，
-      # 此处以官方 IPK 为输入提取二进制与 control 元数据，生成 package/ 包目录，再由
-      # OpenWrt 构建系统按 CONFIG_USE_APK=y 重新打包成 APK（二进制与官方 APK 同源一致，
-      # 避免直接解析 APK 的 ADB 二进制格式）。按目标架构 + tag 缓存展开产物，
-      # 相同架构与 tag 零下载零重编，避免把不匹配的预编译架构静默带入固件。
-      - name: Resolve PassWall2 latest tag
-        id: pw2tag
-        run: |
-          TAG=$(curl -fsSL --max-time 30 https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall2/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
-          echo "PassWall2 latest release: $TAG"
-          echo "pw2_tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Restore PassWall2 prebuilt packages
-        id: pw2cache
-        uses: actions/cache/restore@v5
-        with:
-          path: package/passwall2-prebuilt
-          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
-
-      - name: Expand PassWall2 prebuilt packages
-        if: steps.pw2cache.outputs.cache-hit != 'true'
-        env:
-          PW2_ARCH: ${{ env.PW2_ARCH }}
-        run: python3 .github/scripts/passwall2_prebuilt.py
-
-      - name: Verify PassWall2 prebuilt packages
-        run: |
-          test "$(cat package/passwall2-prebuilt/.arch)" = "$PW2_ARCH" || {
-            echo "::error::PassWall2 缓存架构与目标架构不一致"; exit 1;
-          }
-          for pkg in luci-app-passwall2 luci-i18n-passwall2-zh-cn xray-core sing-box; do
-            test -f "package/passwall2-prebuilt/$pkg/Makefile" || {
-              echo "::error::PassWall2 预编译包缺失：$pkg"; exit 1;
-            }
-          done
-          echo "PassWall2 预编译包就绪：$PW2_ARCH / $(cat package/passwall2-prebuilt/.tag)"
-
-      - name: Save PassWall2 prebuilt packages
-        if: >-
-          success() && steps.pw2cache.outputs.cache-hit != 'true' &&
-          github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v5
-        with:
-          path: package/passwall2-prebuilt
-          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
 
       # ===== 动态缓存（v4：内容指纹寻址 + 滚动最新快照 + 仅 main 写缓存）=====
       # 在 v3 基础上按 ba5f3f3 构建实测复盘修正：
@@ -684,20 +688,26 @@ jobs:
           CONFIG_PACKAGE_kmod-tun=y
           CONFIG_PACKAGE_easytier=y
           CONFIG_PACKAGE_luci-app-easytier=y
-          # ccache 的 Kconfig 入口是 `config CCACHE ... if DEVEL`，不先开 DEVEL 会被 defconfig 静默丢弃
+          # ccache 的 Kconfig 入口是 'config CCACHE ... if DEVEL'，不先开 DEVEL 会被 defconfig 静默丢弃
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
           EOF
-          # PassWall2 预编译包在本步骤之前才写入 package/passwall2-prebuilt/，
-          # 而 ./scripts/feeds install -a 已经生成 tmp/info/.scan-packageinfo.stamp
-          # 与 tmp/.config-package.in；随后 Normalize source timestamps 又把新生成的
-          # Makefile mtime 归一到 2000-2002，导致 prepare-tmpinfo 的 scan_unchanged
-          # 认为包树未变化、跳过重扫，defconfig 完全看不到预编译包（静默丢包）。
-          # 无论 PassWall2 展开还是缓存命中，都在 defconfig 前强制重扫 package/ 树。
+          # 显式重扫 package/ 树并重建 Kconfig 符号（不依赖 prepare-tmpinfo 的 mtime 判断）。
+          # Normalize source timestamps 会把所有源码 mtime 归一到 2000-2002，仅删 stamp
+          # 在缓存恢复的 tmp/ 状态下仍可能跳过重扫；此处直接执行与 prepare-tmpinfo 等价的
+          # scan.mk + package-metadata.pl，并在 defconfig 前断言 PassWall2 符号已生成。
           rm -f tmp/info/.scan-packageinfo.stamp tmp/info/.files-packageinfo.stamp \
             tmp/info/.files-packageinfo.* tmp/info/.files-packageinfo-* \
             tmp/info/.overrides-packageinfo-* \
             tmp/.packageinfo tmp/.config-package.in
+          make -j1 -r -s -f include/scan.mk SCAN_TARGET=packageinfo SCAN_DIR=package \
+            SCAN_NAME=package SCAN_DEPTH=5 SCAN_EXTRA="" SCAN_COOKIE=defconfig IS_TTY=1
+          touch tmp/info/.scan-packageinfo.stamp
+          ./scripts/package-metadata.pl config tmp/.packageinfo > tmp/.config-package.in
+          echo "scanned packages: $(grep -c '^config PACKAGE_' tmp/.config-package.in), passwall2-prebuilt: $(grep -c '^config PACKAGE_.*passwall2' tmp/.config-package.in)"
+          grep -Fq 'config PACKAGE_luci-app-passwall2' tmp/.config-package.in || {
+            echo "::error::包扫描未发现 luci-app-passwall2（package/passwall2-prebuilt 未进入 Kconfig）"; exit 1;
+          }
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
           # 防静默丢失：预编译包架构错误、依赖不满足或包定义未扫描到时，
