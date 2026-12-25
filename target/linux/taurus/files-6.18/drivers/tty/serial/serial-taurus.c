@@ -479,7 +479,7 @@ static void taurus_console_write(struct console *co, const char *s,
 	int locked;
 
 	local_irq_save(flags);
-	if (oops_in_progress) {
+	if (oops_in_progress || in_nmi()) {
 		locked = uart_port_trylock(port);
 	} else {
 		uart_port_lock(port);

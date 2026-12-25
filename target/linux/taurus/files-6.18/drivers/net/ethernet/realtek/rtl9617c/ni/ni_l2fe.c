@@ -9,16 +9,17 @@
  */
 
 #include <linux/bitfield.h>
-#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/notifier.h>
 #include <linux/rtnetlink.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -28,7 +29,6 @@
 #include "ni.h"
 #include "ni_ext.h"
 
-#define L2FE_POLL_RETRIES		2000
 #define L2FE_ACC_BUSY			BIT(31)
 #define L2FE_ACC_RBW_WRITE		BIT(30)
 
@@ -173,7 +173,8 @@ static struct {
 	bool initialized;
 	bool notifiers_registered;
 	bool cpu0_mmshp_checked;
-	spinlock_t lock;
+	struct mutex lock;
+	spinlock_t br_lock;
 	struct workqueue_struct *wq;
 	struct work_struct reg_work;
 	struct rtl_l2fe_port_state ports[L2FE_NUM_PORT_SLOTS];
@@ -183,7 +184,8 @@ static struct {
 	struct list_head fdb_list;
 	u32 fdb_count;
 } l2fe_st = {
-	.lock = __SPIN_LOCK_UNLOCKED(l2fe_st.lock),
+	.lock = __MUTEX_INITIALIZER(l2fe_st.lock),
+	.br_lock = __SPIN_LOCK_UNLOCKED(l2fe_st.br_lock),
 	.fdb_list = LIST_HEAD_INIT(l2fe_st.fdb_list),
 };
 
@@ -216,19 +218,6 @@ rtl_l2fe_get_lan_port(const struct net_device *dev)
 static bool rtl_l2fe_port_dev_check(const struct net_device *dev)
 {
 	return rtl_l2fe_get_lan_port(dev) != NULL;
-}
-
-static int l2fe_wait_busy(struct rtl9617c_ni *ni, u32 reg)
-{
-	int retries = L2FE_POLL_RETRIES;
-
-	while (rtl_ni_read(ni, reg) & L2FE_ACC_BUSY) {
-		if (!--retries)
-			return -ETIMEDOUT;
-		udelay(1);
-	}
-
-	return 0;
 }
 
 static bool rtl_l2fe_has_bridge_locked(struct net_device *br_dev)
@@ -289,130 +278,113 @@ static void rtl_l2fe_prune_bridges_locked(void)
 static int l2fe_mmshp_read_locked(struct rtl9617c_ni *ni, u32 lspid,
 				  u32 *hi, u32 *lo)
 {
+	u32 words[2];
 	int ret;
 
-	ret = l2fe_wait_busy(ni, L2FE_PLE_MMSHP_ACC);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L2FE_MMSHP,
+				   L2FE_PLE_MMSHP_ACC,
+				   lspid | L2FE_ACC_BUSY, L2FE_ACC_BUSY,
+				   L2FE_PLE_MMSHP_DATA0, words, 2);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, L2FE_PLE_MMSHP_ACC, lspid | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_PLE_MMSHP_ACC);
-	if (ret)
-		return ret;
-
-	*hi = rtl_ni_read(ni, L2FE_PLE_MMSHP_DATA1);
-	*lo = rtl_ni_read(ni, L2FE_PLE_MMSHP_DATA0);
+	*lo = words[0];
+	*hi = words[1];
 	return 0;
 }
 
 static int l2fe_mmshp_write_locked(struct rtl9617c_ni *ni, u32 lspid,
 				   u32 hi, u32 lo)
 {
-	int ret;
+	u32 words[2] = { lo, hi };
 
-	ret = l2fe_wait_busy(ni, L2FE_PLE_MMSHP_ACC);
-	if (ret)
-		return ret;
-
-	rtl_ni_write(ni, L2FE_PLE_MMSHP_DATA1, hi);
-	rtl_ni_write(ni, L2FE_PLE_MMSHP_DATA0, lo);
-	rtl_ni_write(ni, L2FE_PLE_MMSHP_ACC,
-		     lspid | L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY);
-	return l2fe_wait_busy(ni, L2FE_PLE_MMSHP_ACC);
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_MMSHP,
+				     L2FE_PLE_MMSHP_ACC,
+				     lspid | L2FE_ACC_RBW_WRITE |
+				     L2FE_ACC_BUSY,
+				     L2FE_ACC_BUSY,
+				     L2FE_PLE_MMSHP_DATA0, words, 2);
 }
 
 /* Indirect ELPB egress STP status RMW (DATA0 BIT(1)) */
 static int l2fe_elpb_set_stp_locked(struct rtl9617c_ni *ni, u32 ldpid,
 				    bool forward)
 {
-	u32 d1, d0, new_d0;
+	u32 words[2], new_d0;
 	int ret;
 
-	ret = l2fe_wait_busy(ni, RTL_L2FE_PLC_ELPB_ACCESS);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L2FE_ELPB);
+	ret = rtl_ne_ind_read_desc_locked(&ni->ind, RTL_NE_IND_L2FE_ELPB,
+					  RTL_L2FE_PLC_ELPB_ACCESS,
+					  ldpid | L2FE_ACC_BUSY,
+					  L2FE_ACC_BUSY,
+					  RTL_L2FE_PLC_ELPB_DATA0,
+					  words, 2);
 	if (ret)
-		return ret;
+		goto out;
 
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, RTL_L2FE_PLC_ELPB_ACCESS);
-	if (ret)
-		return ret;
+	new_d0 = forward ? (words[0] | RTL_L2FE_PLC_ELPB_STP_STATUS) :
+			   (words[0] & ~RTL_L2FE_PLC_ELPB_STP_STATUS);
+	if (new_d0 == words[0])
+		goto out;
 
-	d1 = rtl_ni_read(ni, RTL_L2FE_PLC_ELPB_DATA1);
-	d0 = rtl_ni_read(ni, RTL_L2FE_PLC_ELPB_DATA0);
-	new_d0 = forward ? (d0 | RTL_L2FE_PLC_ELPB_STP_STATUS) :
-			   (d0 & ~RTL_L2FE_PLC_ELPB_STP_STATUS);
-	if (new_d0 == d0)
-		return 0;
-
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, d1);
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, new_d0);
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_ACCESS,
-		     ldpid | L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY);
-	return l2fe_wait_busy(ni, RTL_L2FE_PLC_ELPB_ACCESS);
+	words[0] = new_d0;
+	ret = rtl_ne_ind_write_desc_locked(&ni->ind, RTL_NE_IND_L2FE_ELPB,
+					   RTL_L2FE_PLC_ELPB_ACCESS,
+					   ldpid | L2FE_ACC_RBW_WRITE |
+					   L2FE_ACC_BUSY,
+					   L2FE_ACC_BUSY,
+					   RTL_L2FE_PLC_ELPB_DATA0,
+					   words, 2);
+out:
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L2FE_ELPB);
+	return ret;
 }
 
 /* Indirect ILPB default_vid read/RMW (word1 bits [14:3]) */
 static int l2fe_ilpb_read_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 					  u16 *vid)
 {
-	unsigned long flags = 0;
+	u32 words[5];
 	int ret;
-	u32 d3;
 
-	spin_lock_irqsave(&ni->te.lock, flags);
-	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
+	ret = rtl_ne_ind_read_desc(&ni->ind, RTL_NE_IND_L2FE_ILPB,
+				   L2FE_ILPB_ACC,
+				   ldpid | L2FE_ACC_BUSY, L2FE_ACC_BUSY,
+				   L2FE_ILPB_DATA0, words, 5);
 	if (ret)
-		goto out;
+		return ret;
 
-	rtl_ni_write(ni, L2FE_ILPB_ACC, ldpid | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
-	if (ret)
-		goto out;
-
-	d3 = rtl_ni_read(ni, L2FE_ILPB_DATA3);
-	*vid = FIELD_GET(L2FE_ILPB_DFT_VID_MASK, d3);
-	ret = 0;
-out:
-	spin_unlock_irqrestore(&ni->te.lock, flags);
-	return ret;
+	*vid = FIELD_GET(L2FE_ILPB_DFT_VID_MASK, words[3]);
+	return 0;
 }
 
 static int l2fe_ilpb_write_dft_vid_locked(struct rtl9617c_ni *ni, u32 ldpid,
 					   u16 vid)
 {
-	unsigned long flags = 0;
-	u32 d4, d3, d2, d1, d0;
+	u32 words[5];
 	int ret;
 
-	spin_lock_irqsave(&ni->te.lock, flags);
-	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L2FE_ILPB);
+	ret = rtl_ne_ind_read_desc_locked(&ni->ind, RTL_NE_IND_L2FE_ILPB,
+					  L2FE_ILPB_ACC,
+					  ldpid | L2FE_ACC_BUSY,
+					  L2FE_ACC_BUSY,
+					  L2FE_ILPB_DATA0, words, 5);
 	if (ret)
 		goto out;
 
-	rtl_ni_write(ni, L2FE_ILPB_ACC, ldpid | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
-	if (ret)
-		goto out;
+	words[3] = (words[3] & ~L2FE_ILPB_DFT_VID_MASK) |
+		   FIELD_PREP(L2FE_ILPB_DFT_VID_MASK, vid & 0xfffU);
 
-	d4 = rtl_ni_read(ni, L2FE_ILPB_DATA4);
-	d3 = rtl_ni_read(ni, L2FE_ILPB_DATA3);
-	d2 = rtl_ni_read(ni, L2FE_ILPB_DATA2);
-	d1 = rtl_ni_read(ni, L2FE_ILPB_DATA1);
-	d0 = rtl_ni_read(ni, L2FE_ILPB_DATA0);
-
-	d3 = (d3 & ~L2FE_ILPB_DFT_VID_MASK) |
-	     FIELD_PREP(L2FE_ILPB_DFT_VID_MASK, vid & 0xfffU);
-
-	rtl_ni_write(ni, L2FE_ILPB_DATA4, d4);
-	rtl_ni_write(ni, L2FE_ILPB_DATA3, d3);
-	rtl_ni_write(ni, L2FE_ILPB_DATA2, d2);
-	rtl_ni_write(ni, L2FE_ILPB_DATA1, d1);
-	rtl_ni_write(ni, L2FE_ILPB_DATA0, d0);
-	rtl_ni_write(ni, L2FE_ILPB_ACC,
-		     ldpid | L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_ILPB_ACC);
+	ret = rtl_ne_ind_write_desc_locked(&ni->ind, RTL_NE_IND_L2FE_ILPB,
+					   L2FE_ILPB_ACC,
+					   ldpid | L2FE_ACC_RBW_WRITE |
+					   L2FE_ACC_BUSY,
+					   L2FE_ACC_BUSY,
+					   L2FE_ILPB_DATA0, words, 5);
 out:
-	spin_unlock_irqrestore(&ni->te.lock, flags);
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L2FE_ILPB);
 	return ret;
 }
 
@@ -729,7 +701,7 @@ static int l2fe_program_vlan_slot_locked(struct rtl_l2fe_vlan_slot *slot)
 	unsigned int idx = slot - l2fe_st.vlans;
 	u32 fib_idx = L2FE_VLAN_FIB_BASE + idx;
 	u16 member_bm, untag_bm;
-	u32 data1, data0;
+	u32 data0;
 	int ret;
 
 	if (!ni || slot->vid == 0 || slot->vid >= VLAN_N_VID)
@@ -740,16 +712,19 @@ static int l2fe_program_vlan_slot_locked(struct rtl_l2fe_vlan_slot *slot)
 	untag_bm = slot->br_untag_bm & L2FE_LAN_BM_MASK;
 
 	if (!member_bm && !slot->br_cpu) {
+		u32 zero = 0;
+
 		/* Tear down VID mapping cleanly */
-		ret = l2fe_wait_busy(ni, L2FE_VE_VID_ACC);
-		if (ret)
-			return ret;
-		rtl_ni_write(ni, L2FE_VE_VID_DATA, 0);
-		rtl_ni_write(ni, L2FE_VE_VID_ACC,
-			     (slot->vid & 0xfffU) | L2FE_ACC_RBW_WRITE |
-			     L2FE_ACC_BUSY);
-		ret = l2fe_wait_busy(ni, L2FE_VE_VID_ACC);
-		memset(slot, 0, sizeof(*slot));
+		ret = rtl_ne_ind_write_desc(&ni->ind,
+					    RTL_NE_IND_L2FE_VE_VID,
+					    L2FE_VE_VID_ACC,
+					    (slot->vid & 0xfffU) |
+					    L2FE_ACC_RBW_WRITE |
+					    L2FE_ACC_BUSY,
+					    L2FE_ACC_BUSY,
+					    L2FE_VE_VID_DATA, &zero, 1);
+		if (!ret)
+			memset(slot, 0, sizeof(*slot));
 		return ret;
 	}
 
@@ -759,35 +734,42 @@ static int l2fe_program_vlan_slot_locked(struct rtl_l2fe_vlan_slot *slot)
 			untag_bm |= BIT(L2FE_CPU0_BM_BIT);
 	}
 
-	ret = l2fe_wait_busy(ni, L2FE_VE_FIB_ACC);
-	if (ret)
-		return ret;
+	{
+		u32 fib_words[2];
 
-	rtl_ni_write(ni, L2FE_VE_FIB_ACC, fib_idx | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_VE_FIB_ACC);
-	if (ret)
-		return ret;
+		rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L2FE_VE_FIB);
+		ret = rtl_ne_ind_read_desc_locked(&ni->ind,
+						  RTL_NE_IND_L2FE_VE_FIB,
+						  L2FE_VE_FIB_ACC,
+						  fib_idx | L2FE_ACC_BUSY,
+						  L2FE_ACC_BUSY,
+						  L2FE_VE_FIB_DATA0,
+						  fib_words, 2);
+		if (!ret) {
+			fib_words[1] &= ~GENMASK(9, 0);
+			fib_words[0] = ((u32)member_bm << 16) | untag_bm;
+			ret = rtl_ne_ind_write_desc_locked(&ni->ind,
+							   RTL_NE_IND_L2FE_VE_FIB,
+							   L2FE_VE_FIB_ACC,
+							   fib_idx |
+							   L2FE_ACC_RBW_WRITE |
+							   L2FE_ACC_BUSY,
+							   L2FE_ACC_BUSY,
+							   L2FE_VE_FIB_DATA0,
+							   fib_words, 2);
+		}
+		rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L2FE_VE_FIB);
+		if (ret)
+			return ret;
+	}
 
-	data1 = rtl_ni_read(ni, L2FE_VE_FIB_DATA1) & ~GENMASK(9, 0);
-	data0 = ((u32)member_bm << 16) | untag_bm;
-
-	rtl_ni_write(ni, L2FE_VE_FIB_DATA1, data1);
-	rtl_ni_write(ni, L2FE_VE_FIB_DATA0, data0);
-	rtl_ni_write(ni, L2FE_VE_FIB_ACC,
-		     fib_idx | L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY);
-	ret = l2fe_wait_busy(ni, L2FE_VE_FIB_ACC);
-	if (ret)
-		return ret;
-
-	ret = l2fe_wait_busy(ni, L2FE_VE_VID_ACC);
-	if (ret)
-		return ret;
-
-	rtl_ni_write(ni, L2FE_VE_VID_DATA, BIT(0) | (fib_idx << 1));
-	rtl_ni_write(ni, L2FE_VE_VID_ACC,
-		     (slot->vid & 0xfffU) | L2FE_ACC_RBW_WRITE |
-		     L2FE_ACC_BUSY);
-	return l2fe_wait_busy(ni, L2FE_VE_VID_ACC);
+	data0 = BIT(0) | (fib_idx << 1);
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_VE_VID,
+				     L2FE_VE_VID_ACC,
+				     (slot->vid & 0xfffU) |
+				     L2FE_ACC_RBW_WRITE | L2FE_ACC_BUSY,
+				     L2FE_ACC_BUSY,
+				     L2FE_VE_VID_DATA, &data0, 1);
 }
 
 /* L2FE L2E HW FDB indirect add/del (verified against ca-ne.ko __aal_mac_2_fdb_data) */
@@ -795,7 +777,7 @@ static int l2fe_hw_fdb_op_locked(const u8 *mac, u16 vid, u16 ldpid,
 				 bool is_static, bool add)
 {
 	struct rtl9617c_ni *ni = l2fe_st.ni;
-	u32 d3, d2, d1, d0;
+	u32 d3, d2, d1, d0, sts = 0;
 	u16 kv = vid & 0xfffU;
 	int ret;
 
@@ -810,24 +792,33 @@ static int l2fe_hw_fdb_op_locked(const u8 *mac, u16 vid, u16 ldpid,
 	d0 = ((u32)(kv & 0x1ffU) << 23) | BIT(21) | BIT(20) |
 	     (is_static ? BIT(19) : 0U) | (0xffU << 11) | (ldpid & 0x3ffU);
 
-	ret = l2fe_wait_busy(ni, L2FE_L2E_ACC);
+	rtl_ne_ind_lock(&ni->ind, RTL_NE_IND_L2FE_FDB);
+	ret = rtl_ne_ind_wait_timeout_locked(&ni->ind, RTL_NE_IND_L2FE_FDB,
+					     L2FE_L2E_ACC, L2FE_ACC_BUSY,
+					     RTL_NE_IND_SLOW_TIMEOUT_US);
+	if (ret)
+		goto out;
+
+	rtl_ni_io_write(ni, L2FE_L2E_STS, 0);
+	rtl_ni_io_write(ni, L2FE_L2E_DATA0, d0);
+	rtl_ni_io_write(ni, L2FE_L2E_DATA1, d1);
+	rtl_ni_io_write(ni, L2FE_L2E_DATA2, d2);
+	rtl_ni_io_write(ni, L2FE_L2E_DATA3, d3);
+	rtl_ni_io_write(ni, L2FE_L2E_ACC,
+			(add ? L2FE_L2E_CMD_ADD : L2FE_L2E_CMD_DEL) |
+			L2FE_ACC_BUSY);
+
+	ret = rtl_ne_ind_wait_timeout_locked(&ni->ind, RTL_NE_IND_L2FE_FDB,
+					     L2FE_L2E_ACC, L2FE_ACC_BUSY,
+					     RTL_NE_IND_SLOW_TIMEOUT_US);
+	if (!ret)
+		sts = rtl_ni_io_read(ni, L2FE_L2E_STS);
+out:
+	rtl_ne_ind_unlock(&ni->ind, RTL_NE_IND_L2FE_FDB);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, L2FE_L2E_STS, 0);
-	rtl_ni_write(ni, L2FE_L2E_DATA0, d0);
-	rtl_ni_write(ni, L2FE_L2E_DATA1, d1);
-	rtl_ni_write(ni, L2FE_L2E_DATA2, d2);
-	rtl_ni_write(ni, L2FE_L2E_DATA3, d3);
-	rtl_ni_write(ni, L2FE_L2E_ACC,
-		     (add ? L2FE_L2E_CMD_ADD : L2FE_L2E_CMD_DEL) |
-		     L2FE_ACC_BUSY);
-
-	ret = l2fe_wait_busy(ni, L2FE_L2E_ACC);
-	if (ret)
-		return ret;
-
-	if (add && (rtl_ni_read(ni, L2FE_L2E_STS) & 0xfU) != L2FE_L2E_STS_OK)
+	if (add && (sts & 0xfU) != L2FE_L2E_STS_OK)
 		return -ENOSPC;
 
 	return 0;
@@ -862,6 +853,7 @@ static void l2fe_flush_fdb_by_ifindex_locked(int ifindex, bool include_static)
 		list_del(&ent->list);
 		l2fe_st.fdb_count--;
 		kfree(ent);
+		cond_resched();
 	}
 }
 
@@ -889,7 +881,6 @@ static void rtl_l2fe_fdb_work(struct work_struct *work)
 	bool is_lan_bridge_port;
 	bool is_br_master;
 	u16 target_ldpid;
-	unsigned long flags;
 	bool is_static;
 	int err = 0;
 
@@ -899,19 +890,19 @@ static void rtl_l2fe_fdb_work(struct work_struct *work)
 	is_br_master = netif_is_bridge_master(ndev);
 	master = is_br_master ? ndev : netdev_master_upper_dev_get(ndev);
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	is_lan_bridge_port = port || (master && netif_is_bridge_master(master) &&
 				      rtl_l2fe_has_bridge_locked(master));
 
 	if (is_br_master) {
 		if (!rtl_l2fe_has_bridge_locked(ndev)) {
-			spin_unlock_irqrestore(&l2fe_st.lock, flags);
+			mutex_unlock(&l2fe_st.lock);
 			goto out_unlock;
 		}
 		target_ldpid = L2FE_CPU0_LDPID;
 	} else if (port) {
 		if (!l2fe_st.ports[port->id].bridged) {
-			spin_unlock_irqrestore(&l2fe_st.lock, flags);
+			mutex_unlock(&l2fe_st.lock);
 			goto out_unlock;
 		}
 		target_ldpid = port->id;
@@ -919,13 +910,13 @@ static void rtl_l2fe_fdb_work(struct work_struct *work)
 		/* Foreign port (e.g. Wi-Fi) in br-lan: forward via CPU0 (16) */
 		target_ldpid = L2FE_CPU0_LDPID;
 	} else {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		goto out_unlock;
 	}
 
 	/* Local/router MACs stay handled by L2FE PE MY_MAC -> L3FE (25) */
 	if (w->is_local || is_br_master) {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		goto out_unlock;
 	}
 
@@ -948,7 +939,7 @@ static void rtl_l2fe_fdb_work(struct work_struct *work)
 						    true);
 			if (!err) {
 				if (!ent && l2fe_st.fdb_count < L2FE_MAX_SW_FDB) {
-					ent = kzalloc(sizeof(*ent), GFP_ATOMIC);
+					ent = kzalloc(sizeof(*ent), GFP_KERNEL);
 					if (ent) {
 						ether_addr_copy(ent->mac, w->mac);
 						ent->orig_vid = w->vid;
@@ -984,7 +975,7 @@ static void rtl_l2fe_fdb_work(struct work_struct *work)
 		}
 	}
 
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 
 	if (notify_offload) {
 		struct switchdev_notifier_fdb_info info = {};
@@ -1002,20 +993,29 @@ out_unlock:
 	kfree(w);
 }
 
-/* Switchdev attribute handler (safe under spinlock in both atomic & blocking) */
+static int rtl_l2fe_port_attr_pre_set(struct net_device *ndev, const void *ctx,
+				      const struct switchdev_attr *attr,
+				      struct netlink_ext_ack *extack)
+{
+	if (attr->id != SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS)
+		return -EOPNOTSUPP;
+	if (attr->u.brport_flags.mask & ~L2FE_SUPPORTED_BR_FLAGS)
+		return -EINVAL;
+	return 0;
+}
+
 static int rtl_l2fe_port_attr_set(struct net_device *ndev, const void *ctx,
 				  const struct switchdev_attr *attr,
 				  struct netlink_ext_ack *extack)
 {
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(ndev);
 	struct rtl_l2fe_port_state *ps;
-	unsigned long flags;
 	int ret = 0;
 
 	if (!port)
 		return -EOPNOTSUPP;
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	ps = &l2fe_st.ports[port->id];
 
 	switch (attr->id) {
@@ -1061,7 +1061,7 @@ static int rtl_l2fe_port_attr_set(struct net_device *ndev, const void *ctx,
 		break;
 	}
 
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 	return ret;
 }
 
@@ -1072,7 +1072,6 @@ static int rtl_l2fe_port_obj_add(struct net_device *ndev, const void *ctx,
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(ndev);
 	const struct switchdev_obj_port_vlan *vlan;
 	struct rtl_l2fe_vlan_slot *slot;
-	unsigned long flags;
 	bool cpu_port;
 	bool untag;
 	int ret;
@@ -1087,10 +1086,10 @@ static int rtl_l2fe_port_obj_add(struct net_device *ndev, const void *ctx,
 	cpu_port = netif_is_bridge_master(vlan->obj.orig_dev);
 	untag = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	slot = l2fe_find_vlan_locked(vlan->vid, true);
 	if (!slot) {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		return -ENOSPC;
 	}
 
@@ -1114,7 +1113,7 @@ static int rtl_l2fe_port_obj_add(struct net_device *ndev, const void *ctx,
 	}
 
 	ret = l2fe_program_vlan_slot_locked(slot);
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 	return ret;
 }
 
@@ -1124,7 +1123,6 @@ static int rtl_l2fe_port_obj_del(struct net_device *ndev, const void *ctx,
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(ndev);
 	const struct switchdev_obj_port_vlan *vlan;
 	struct rtl_l2fe_vlan_slot *slot;
-	unsigned long flags;
 	bool cpu_port;
 	int ret;
 
@@ -1137,10 +1135,10 @@ static int rtl_l2fe_port_obj_del(struct net_device *ndev, const void *ctx,
 
 	cpu_port = netif_is_bridge_master(vlan->obj.orig_dev);
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	slot = l2fe_find_vlan_locked(vlan->vid, false);
 	if (!slot) {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		return 0;
 	}
 
@@ -1157,7 +1155,7 @@ static int rtl_l2fe_port_obj_del(struct net_device *ndev, const void *ctx,
 	}
 
 	ret = l2fe_program_vlan_slot_locked(slot);
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 	return ret;
 }
 
@@ -1175,7 +1173,7 @@ static int rtl_l2fe_switchdev_event(struct notifier_block *nb,
 	if (event == SWITCHDEV_PORT_ATTR_SET) {
 		err = switchdev_handle_port_attr_set(ndev, ptr,
 						     rtl_l2fe_port_dev_check,
-						     rtl_l2fe_port_attr_set);
+						     rtl_l2fe_port_attr_pre_set);
 		return notifier_from_errno(err);
 	}
 
@@ -1193,7 +1191,7 @@ static int rtl_l2fe_switchdev_event(struct notifier_block *nb,
 	master = netif_is_bridge_master(ndev) ?
 		 ndev : netdev_master_upper_dev_get_rcu(ndev);
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	spin_lock_irqsave(&l2fe_st.br_lock, flags);
 	if (rtl_l2fe_get_lan_port(ndev)) {
 		relevant = true;
 	} else if (master && netif_is_bridge_master(master) &&
@@ -1202,7 +1200,7 @@ static int rtl_l2fe_switchdev_event(struct notifier_block *nb,
 	} else {
 		relevant = false;
 	}
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	spin_unlock_irqrestore(&l2fe_st.br_lock, flags);
 
 	if (!relevant)
 		return NOTIFY_DONE;
@@ -1264,6 +1262,7 @@ static void rtl_l2fe_update_port_from_dev_locked(struct net_device *dev,
 						 bool registered)
 {
 	struct rtl_l2fe_port_state *ps = &l2fe_st.ports[port->id];
+	unsigned long flags;
 
 	ps->dev = registered ? dev : NULL;
 	ps->registered = registered;
@@ -1272,8 +1271,10 @@ static void rtl_l2fe_update_port_from_dev_locked(struct net_device *dev,
 		struct rtl_l2fe_bridge_state *br =
 			rtl_l2fe_get_bridge_locked(master, true);
 
+		spin_lock_irqsave(&l2fe_st.br_lock, flags);
 		ps->bridged = true;
 		ps->master = master;
+		spin_unlock_irqrestore(&l2fe_st.br_lock, flags);
 		ps->stp_state = br_port_get_stp_state(dev);
 		ps->isolated = br_port_flag_is_set(dev, BR_ISOLATED);
 		ps->hairpin = br_port_flag_is_set(dev, BR_HAIRPIN_MODE);
@@ -1281,8 +1282,10 @@ static void rtl_l2fe_update_port_from_dev_locked(struct net_device *dev,
 		if (br)
 			ether_addr_copy(br->mac, master->dev_addr);
 	} else {
+		spin_lock_irqsave(&l2fe_st.br_lock, flags);
 		ps->bridged = false;
 		ps->master = NULL;
+		spin_unlock_irqrestore(&l2fe_st.br_lock, flags);
 		ps->stp_state = BR_STATE_DISABLED;
 		ps->isolated = false;
 		ps->hairpin = false;
@@ -1300,22 +1303,21 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(dev);
 	struct netdev_notifier_changeupper_info *cu;
 	struct rtl_l2fe_bridge_state *br;
-	unsigned long flags;
 
 	switch (event) {
 	case NETDEV_REGISTER:
 	case NETDEV_UP:
 		if (!port)
 			return NOTIFY_DONE;
-		spin_lock_irqsave(&l2fe_st.lock, flags);
+		mutex_lock(&l2fe_st.lock);
 		rtl_l2fe_update_port_from_dev_locked(dev, port,
 						     netdev_master_upper_dev_get(dev),
 						     true);
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		break;
 
 	case NETDEV_DOWN:
-		spin_lock_irqsave(&l2fe_st.lock, flags);
+		mutex_lock(&l2fe_st.lock);
 		if (port) {
 			l2fe_flush_fdb_by_ifindex_locked(dev->ifindex, false);
 			l2fe_sync_ports_hw_locked();
@@ -1327,11 +1329,11 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 				l2fe_flush_fdb_by_ifindex_locked(dev->ifindex,
 								 false);
 		}
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		break;
 
 	case NETDEV_UNREGISTER:
-		spin_lock_irqsave(&l2fe_st.lock, flags);
+		mutex_lock(&l2fe_st.lock);
 		if (port) {
 			l2fe_flush_fdb_by_ifindex_locked(dev->ifindex, true);
 			rtl_l2fe_update_port_from_dev_locked(dev, port, NULL,
@@ -1339,11 +1341,11 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 		} else {
 			l2fe_flush_fdb_by_ifindex_locked(dev->ifindex, true);
 		}
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		break;
 
 	case NETDEV_CHANGEADDR:
-		spin_lock_irqsave(&l2fe_st.lock, flags);
+		mutex_lock(&l2fe_st.lock);
 		if (port && l2fe_st.ports[port->id].bridged) {
 			l2fe_mymac_sync_locked();
 		} else if (netif_is_bridge_master(dev)) {
@@ -1353,7 +1355,7 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 				l2fe_mymac_sync_locked();
 			}
 		}
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		break;
 
 	case NETDEV_CHANGEUPPER:
@@ -1362,7 +1364,7 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 		    !netif_is_bridge_master(cu->upper_dev))
 			return NOTIFY_DONE;
 
-		spin_lock_irqsave(&l2fe_st.lock, flags);
+		mutex_lock(&l2fe_st.lock);
 		if (port) {
 			if (!cu->linking)
 				l2fe_flush_fdb_by_ifindex_locked(dev->ifindex,
@@ -1377,7 +1379,7 @@ static int rtl_l2fe_netdev_event(struct notifier_block *nb,
 			/* Foreign bridge port (e.g. Wi-Fi) left br-lan */
 			l2fe_flush_fdb_by_ifindex_locked(dev->ifindex, true);
 		}
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		break;
 
 	default:
@@ -1403,7 +1405,6 @@ int rtl_ni_l2fe_vlan_rx_add(struct net_device *dev, __be16 proto, u16 vid)
 {
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(dev);
 	struct rtl_l2fe_vlan_slot *slot;
-	unsigned long flags;
 	int ret;
 
 	if (!rtl_ni_l2fe_bridge_offload)
@@ -1418,16 +1419,16 @@ int rtl_ni_l2fe_vlan_rx_add(struct net_device *dev, __be16 proto, u16 vid)
 
 	rtl_ni_l2fe_register_ni(port->ni);
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	slot = l2fe_find_vlan_locked(vid, true);
 	if (!slot) {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		return -ENOSPC;
 	}
 
 	slot->ndo_member_bm |= BIT(port->id);
 	ret = l2fe_program_vlan_slot_locked(slot);
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 
 	return ret;
 }
@@ -1436,7 +1437,6 @@ int rtl_ni_l2fe_vlan_rx_kill(struct net_device *dev, __be16 proto, u16 vid)
 {
 	struct rtl9617c_ni_port *port = rtl_l2fe_get_lan_port(dev);
 	struct rtl_l2fe_vlan_slot *slot;
-	unsigned long flags;
 	int ret;
 
 	if (!rtl_ni_l2fe_bridge_offload)
@@ -1446,16 +1446,16 @@ int rtl_ni_l2fe_vlan_rx_kill(struct net_device *dev, __be16 proto, u16 vid)
 	    vid == 0 || vid >= VLAN_N_VID || port->ni->fe)
 		return 0;
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	slot = l2fe_find_vlan_locked(vid, false);
 	if (!slot) {
-		spin_unlock_irqrestore(&l2fe_st.lock, flags);
+		mutex_unlock(&l2fe_st.lock);
 		return 0;
 	}
 
 	slot->ndo_member_bm &= ~BIT(port->id);
 	ret = l2fe_program_vlan_slot_locked(slot);
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 
 	return ret;
 }
@@ -1505,13 +1505,12 @@ static void l2fe_register_notifiers_work(struct work_struct *work)
 
 void rtl_ni_l2fe_register_ni(struct rtl9617c_ni *ni)
 {
-	unsigned long flags;
 	bool init_needed = false;
 
 	if (!ni || !rtl_ni_l2fe_bridge_offload || ni->fe)
 		return;
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	if (!l2fe_st.initialized) {
 		INIT_LIST_HEAD(&l2fe_st.fdb_list);
 		l2fe_st.ni = ni;
@@ -1519,7 +1518,7 @@ void rtl_ni_l2fe_register_ni(struct rtl9617c_ni *ni)
 		l2fe_st.initialized = true;
 		init_needed = true;
 	}
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 
 	if (!init_needed)
 		return;
@@ -1571,25 +1570,28 @@ void rtl_ni_l2fe_unregister_ni(void)
 		l2fe_st.wq = NULL;
 	}
 
-	spin_lock_irqsave(&l2fe_st.lock, flags);
+	mutex_lock(&l2fe_st.lock);
 	list_for_each_entry_safe(ent, tmp, &l2fe_st.fdb_list, list) {
 		l2fe_hw_fdb_op_locked(ent->mac, ent->key_vid, ent->ldpid,
 				      ent->is_static, false);
 		list_del(&ent->list);
 		kfree(ent);
+		cond_resched();
 	}
 	l2fe_st.fdb_count = 0;
 
+	spin_lock_irqsave(&l2fe_st.br_lock, flags);
 	for (i = 0; i < L2FE_NUM_PORT_SLOTS; i++) {
 		l2fe_st.ports[i].bridged = false;
 		l2fe_st.ports[i].master = NULL;
 		l2fe_st.ports[i].br_pvid = 0;
 	}
+	spin_unlock_irqrestore(&l2fe_st.br_lock, flags);
 	memset(l2fe_st.bridges, 0, sizeof(l2fe_st.bridges));
 	l2fe_sync_ports_hw_locked();
 	l2fe_st.initialized = false;
 	l2fe_st.ni = NULL;
-	spin_unlock_irqrestore(&l2fe_st.lock, flags);
+	mutex_unlock(&l2fe_st.lock);
 }
 
 #ifndef MODULE

@@ -14,7 +14,6 @@
  */
 
 #include <linux/debugfs.h>
-#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
@@ -24,6 +23,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#include "../rtl9617c_ind.h"
 #include "../rtl9617c_regs.h"
 #include "ni_te_flow.h"
 #include "ni_pie.h"
@@ -41,52 +41,33 @@ static inline void pie_write(struct rtl_te_flow *te, u32 reg, u32 val)
 	regmap_write(te->regs, reg, val);
 }
 
-/* Cap indirect VOQ map poll under IRQ-off spinlock to 200 us per entry. */
-#define PIE_VOQ_MAP_POLL_MAX		200u
-
-static int pie_voq_map_wait(struct rtl_te_flow *te)
-{
-	unsigned int i;
-
-	for (i = 0; i < PIE_VOQ_MAP_POLL_MAX; i++) {
-		if (!(pie_read(te, L3TE_PIE_VOQ_MAP_ACC) & L3TE_IND_BUSY))
-			return 0;
-		udelay(1);
-	}
-	return -ETIMEDOUT;
-}
-
-static int pie_voq_map_write_locked(struct rtl_te_flow *te, u8 lpid, u8 cos,
-				    u8 pie_voq, bool ena)
+static int pie_voq_map_write(struct rtl_te_flow *te, u8 lpid, u8 cos,
+			     u8 pie_voq, bool ena)
 {
 	u32 addr = (((u32)lpid & 0x1fU) << 3) | (cos & 0x7U);
 	u32 data = (pie_voq & 0xfU) | (ena ? BIT(4) : 0U);
-	int ret;
 
-	ret = pie_voq_map_wait(te);
-	if (ret)
-		return ret;
-	pie_write(te, L3TE_PIE_VOQ_MAP_DATA, data);
-	pie_write(te, L3TE_PIE_VOQ_MAP_ACC,
-		  L3TE_IND_BUSY | L3TE_IND_WRITE | addr);
-	return pie_voq_map_wait(te);
+	return rtl_ne_ind_write_desc(te->ind, RTL_NE_IND_L3TE_PIE_VOQ,
+				     L3TE_PIE_VOQ_MAP_ACC,
+				     L3TE_IND_BUSY | L3TE_IND_WRITE | addr,
+				     L3TE_IND_BUSY,
+				     L3TE_PIE_VOQ_MAP_DATA, &data, 1);
 }
 
-static int pie_voq_map_read_locked(struct rtl_te_flow *te, u8 lpid, u8 cos,
-				   u8 *pie_voq, bool *ena)
+static int pie_voq_map_read(struct rtl_te_flow *te, u8 lpid, u8 cos,
+			    u8 *pie_voq, bool *ena)
 {
 	u32 addr = (((u32)lpid & 0x1fU) << 3) | (cos & 0x7U);
-	u32 data;
+	u32 data = 0;
 	int ret;
 
-	ret = pie_voq_map_wait(te);
+	ret = rtl_ne_ind_read_desc(te->ind, RTL_NE_IND_L3TE_PIE_VOQ,
+				   L3TE_PIE_VOQ_MAP_ACC,
+				   L3TE_IND_BUSY | addr,
+				   L3TE_IND_BUSY,
+				   L3TE_PIE_VOQ_MAP_DATA, &data, 1);
 	if (ret)
 		return ret;
-	pie_write(te, L3TE_PIE_VOQ_MAP_ACC, L3TE_IND_BUSY | addr);
-	ret = pie_voq_map_wait(te);
-	if (ret)
-		return ret;
-	data = pie_read(te, L3TE_PIE_VOQ_MAP_DATA);
 	*pie_voq = data & 0xfU;
 	*ena = !!(data & BIT(4));
 	return 0;
@@ -95,11 +76,10 @@ static int pie_voq_map_read_locked(struct rtl_te_flow *te, u8 lpid, u8 cos,
 /* Reproduces OEM aal_l3_te_pie_reset (@0x75aa0) silicon defaults. */
 static int pie_hw_reset(struct rtl_te_flow *te)
 {
-	unsigned long flags;
 	unsigned int p, v, lpid, cos, w;
 	int ret = 0;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pie_lock);
 	for (p = 0; p < L3TE_PIE_POOLS; p++) {
 		pie_write(te, L3TE_PIE_BUFF_THRESH(p), 0xaaaaU);
 		pie_write(te, L3TE_PIE_AB_VAL(p), 2U | (17U << 6));
@@ -139,14 +119,11 @@ static int pie_hw_reset(struct rtl_te_flow *te)
 	pie_write(te, L3FE_HS_AQM_MID, L3FE_HS_AQM_MID_DEFAULT);
 	pie_write(te, L3FE_HS_AQM_BIG, L3FE_HS_AQM_BIG_DEFAULT);
 	pie_write(te, L3FE_HS_AQM_INTER, L3FE_HS_AQM_INTER_DEFAULT);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pie_lock);
 
 	for (lpid = 0; lpid < 32U && !ret; lpid++) {
-		for (cos = 0; cos < 8U && !ret; cos++) {
-			spin_lock_irqsave(&te->lock, flags);
-			ret = pie_voq_map_write_locked(te, lpid, cos, 0, false);
-			spin_unlock_irqrestore(&te->lock, flags);
-		}
+		for (cos = 0; cos < 8U && !ret; cos++)
+			ret = pie_voq_map_write(te, lpid, cos, 0, false);
 		cond_resched();
 	}
 	return ret;
@@ -177,21 +154,23 @@ static int pie_show(struct seq_file *s, void *unused)
 {
 	struct rtl_te_flow *te = s->private;
 	struct pie_show_snap *snap;
-	unsigned long flags;
 	unsigned int i, p, v;
 
 	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pie_lock);
+	mutex_lock(&te->glb_lock);
 	snap->glb = pie_read(te, L3TE_TE_GLB_CTRL);
 	snap->aqm_set = pie_read(te, L3FE_HS_AQM_SET);
+	for (i = 0; i < 4; i++)
+		snap->port_en[i] = pie_read(te, L3TE_PIE_WRED_PORT_EN(i));
+	mutex_unlock(&te->glb_lock);
+
 	snap->aqm_mid = pie_read(te, L3FE_HS_AQM_MID);
 	snap->aqm_big = pie_read(te, L3FE_HS_AQM_BIG);
 	snap->aqm_inter = pie_read(te, L3FE_HS_AQM_INTER);
-	for (i = 0; i < 4; i++)
-		snap->port_en[i] = pie_read(te, L3TE_PIE_WRED_PORT_EN(i));
 
 	for (p = 0; p < L3TE_PIE_POOLS; p++) {
 		snap->buff[p] = pie_read(te, L3TE_PIE_BUFF_THRESH(p)) & 0x1fffffU;
@@ -213,7 +192,7 @@ static int pie_show(struct seq_file *s, void *unused)
 		snap->accu[v] = pie_read(te, L3TE_PIE_CURR_ACCU_BYTES) & 0x1fffffU;
 	}
 	pie_write(te, L3TE_PIE_STATUS_SEL, 0);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pie_lock);
 
 	seq_printf(s,
 		   "mode=%s cm_selection=%u wred_en=%u ecn=%u aqm_set=0x%08x aqm_mid=0x%08x aqm_big=0x%08x aqm_inter=0x%08x\n",
@@ -252,10 +231,8 @@ static int pie_show(struct seq_file *s, void *unused)
 		bool mapped_en = false;
 		int ret;
 
-		spin_lock_irqsave(&te->lock, flags);
-		ret = pie_voq_map_read_locked(te, i >> 3, i & 7,
-					      &mapped_voq, &mapped_en);
-		spin_unlock_irqrestore(&te->lock, flags);
+		ret = pie_voq_map_read(te, i >> 3, i & 7,
+				       &mapped_voq, &mapped_en);
 		if (ret)
 			break;
 		if (mapped_en)
@@ -274,7 +251,6 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 	struct rtl_te_flow *te = seq->private;
 	char buf[192], *cur, *cmd, *tok[8];
 	unsigned int ntok = 0;
-	unsigned long flags;
 	int ret = 0;
 
 	if (!count || count >= sizeof(buf))
@@ -309,7 +285,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 
 		if (ntok != 1 || kstrtou32(tok[0], 0, &en) || en > 1)
 			return -EINVAL;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->glb_lock);
 		if (en) {
 			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL,
 				   L3TE_GLB_CTRL_WRED_EN,
@@ -323,7 +299,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 			rtl_ne_rmw(te->regs, L3FE_HS_AQM_SET,
 				   L3FE_HS_AQM_SET_EN, 0);
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->glb_lock);
 	} else if (!strcmp(cmd, "port")) {
 		u32 dir, ldpid, en, idx, w, reg, val;
 
@@ -335,14 +311,14 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 		idx = (dir << 6) | ldpid;
 		w = idx >> 5;
 		reg = L3TE_PIE_WRED_PORT_EN(w);
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->glb_lock);
 		val = pie_read(te, reg);
 		if (en)
 			val |= BIT(idx & 31);
 		else
 			val &= ~BIT(idx & 31);
 		pie_write(te, reg, val);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->glb_lock);
 	} else if (!strcmp(cmd, "map")) {
 		u32 lpid, cos, pvoq, en;
 
@@ -352,9 +328,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 		    kstrtou32(tok[3], 0, &en) ||
 		    lpid > 31 || cos > 7 || pvoq >= L3TE_PIE_VOQS || en > 1)
 			return -EINVAL;
-		spin_lock_irqsave(&te->lock, flags);
-		ret = pie_voq_map_write_locked(te, lpid, cos, pvoq, !!en);
-		spin_unlock_irqrestore(&te->lock, flags);
+		ret = pie_voq_map_write(te, lpid, cos, pvoq, !!en);
 	} else if (!strcmp(cmd, "target")) {
 		u32 v_start = 0, v_end = L3TE_PIE_VOQS;
 		u32 p_start = 0, p_end = L3TE_PIE_POOLS;
@@ -393,7 +367,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 				return -EINVAL;
 			set_brst = true;
 		}
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pie_lock);
 		for (v = v_start; v < v_end; v++) {
 			for (p = p_start; p < p_end; p++) {
 				pie_write(te, L3TE_PIE_LAT_TARGET(v, p), tgt);
@@ -406,7 +380,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 						  brst);
 			}
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pie_lock);
 	} else if (!strcmp(cmd, "rate")) {
 		u32 v_start = 0, v_end = L3TE_PIE_VOQS;
 		u32 svc_mbps, peak_mbps;
@@ -430,12 +404,12 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 			return -EINVAL;
 		svc_bps = (u64)svc_mbps * 125000ULL;
 		peak_bps = (u64)peak_mbps * 125000ULL;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pie_lock);
 		for (v = v_start; v < v_end; v++) {
 			pie_write(te, L3TE_PIE_MAX_SVC_RATE(v), (u32)svc_bps);
 			pie_write(te, L3TE_PIE_PEAK_RATE(v), (u32)peak_bps);
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pie_lock);
 	} else if (!strcmp(cmd, "pool")) {
 		u32 p, buff, a, b, ceil, qfull, burst, mean;
 
@@ -449,14 +423,14 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 		    b > 0x3ffU || ceil > 0x0fffffffU || qfull > 0x1fffffU ||
 		    burst > 0x1fffffU || mean > 15)
 			return -EINVAL;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pie_lock);
 		pie_write(te, L3TE_PIE_BUFF_THRESH(p), buff);
 		pie_write(te, L3TE_PIE_AB_VAL(p), a | (b << 6));
 		pie_write(te, L3TE_PIE_DP_CEIL(p), ceil);
 		pie_write(te, L3TE_PIE_QFULL_THRESH(p), qfull);
 		pie_write(te, L3TE_PIE_DP_BURST(p), burst);
 		pie_write(te, L3TE_PIE_MEAN_PKT(p), mean);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pie_lock);
 	} else if (!strcmp(cmd, "aqm")) {
 		u32 mid, big, inter = L3FE_HS_AQM_INTER_DEFAULT;
 
@@ -465,17 +439,17 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 			return -EINVAL;
 		if (ntok == 3 && kstrtou32(tok[2], 0, &inter))
 			return -EINVAL;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pie_lock);
 		pie_write(te, L3FE_HS_AQM_MID, mid);
 		pie_write(te, L3FE_HS_AQM_BIG, big);
 		pie_write(te, L3FE_HS_AQM_INTER, inter);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pie_lock);
 	} else if (!strcmp(cmd, "ecn")) {
 		u32 en;
 
 		if (ntok != 1 || kstrtou32(tok[0], 0, &en) || en > 1)
 			return -EINVAL;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->glb_lock);
 		if (en) {
 			rtl_ne_rmw(te->regs, L3TE_TE_GLB_CTRL, 0,
 				   L3TE_GLB_CTRL_MARK_ECN_EN |
@@ -487,7 +461,7 @@ static ssize_t pie_debugfs_write(struct file *file, const char __user *ubuf,
 				   L3TE_GLB_CTRL_MARK_ECN_EN |
 				   L3TE_GLB_CTRL_WRED_ECN_EN, 0);
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->glb_lock);
 	} else {
 		return -EINVAL;
 	}

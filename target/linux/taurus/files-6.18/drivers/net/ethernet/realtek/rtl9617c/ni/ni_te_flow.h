@@ -32,6 +32,7 @@
 #include <linux/workqueue.h>
 
 struct rtl9617c_ni;
+struct rtl_ne_ind;
 struct dentry;
 
 /* ------------------------------------------------------------------ */
@@ -42,7 +43,6 @@ struct dentry;
 /* ------------------------------------------------------------------ */
 #define L3TE_IND_BUSY			BIT(31)
 #define L3TE_IND_WRITE			BIT(30)
-#define L3TE_IND_POLL_MAX		4096u
 #define L3TE_IND_IDX_MASK(bits)		((1u << (bits)) - 1u)
 
 /* ------------------------------------------------------------------ */
@@ -515,7 +515,13 @@ struct rtl_te_port_pol3 {
 struct rtl_te_flow {
 	struct device *dev;
 	struct regmap *regs;
-	spinlock_t lock;
+	struct rtl_ne_ind *ind;
+	struct mutex glb_lock;
+	struct mutex pol_flow_lock;
+	struct mutex pol_grp_lock;
+	struct mutex pol_port3_lock;
+	struct mutex wred_lock;
+	struct mutex pie_lock;
 	/* The vendor keeps two independent locks so L2 and L3 DoS programming
 	 * can run concurrently; the register blocks do not overlap.
 	 */

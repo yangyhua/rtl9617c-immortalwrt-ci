@@ -3,7 +3,7 @@
 ccflags-y += -I$(src)
 
 obj-$(CONFIG_RTL9617C_NI) += rtl9617c-ni.o
-rtl9617c-ni-y := ni/ni_main.o ni/ni_port.o ni/ni_dma.o ni/ni_qm.o \
+rtl9617c-ni-y := ni/ni_main.o ni/ni_ind.o ni/ni_port.o ni/ni_dma.o ni/ni_qm.o \
 		 ni/ni_mib.o ni/ni_api.o ni/ni_ptp.o \
 		 ni/ni_qos.o ni/ni_l2fe.o ni/ni_te_flow.o ni/ni_l2_sec.o \
 		 ni/ni_pie.o ni/ni_wifi.o

@@ -44,6 +44,7 @@ extern struct bin_attribute bin_attr_gpon_identity, bin_attr_xgpon_identity;
 extern struct bin_attribute bin_attr_itu_paths, bin_attr_omci_broadcast;
 extern struct bin_attribute bin_attr_epon_key, bin_attr_epon_tx_control;
 extern struct bin_attribute bin_attr_epon_holdover, bin_attr_epon_sla;
+extern struct bin_attribute bin_attr_epon_deregister;
 extern struct bin_attribute bin_attr_pm_counters;
 
 int rtl_pon_serdes_configure(struct rtl9617c_pon *pon, enum rtl_pon_mode mode)
@@ -211,6 +212,7 @@ static const struct bin_attribute *const rtl9617c_pon_bin_attrs[] = {
 	&bin_attr_epon_tx_control,
 	&bin_attr_epon_holdover,
 	&bin_attr_epon_sla,
+	&bin_attr_epon_deregister,
 	&bin_attr_pm_counters,
 	NULL,
 };

@@ -195,14 +195,14 @@ MODULE_PARM_DESC(tx_multivp,
  *   mixed ACE/non-ACE DSU snoop deadlocks under sustained multi-hour load.
  */
 bool rtl_ni_ace_rx;
-module_param_named(ace_rx, rtl_ni_ace_rx, bool, 0644);
+module_param_named(ace_rx, rtl_ni_ace_rx, bool, 0444);
 MODULE_PARM_DESC(ace_rx,
-		 "Skip CPU cache sync on Taurus DSU ACE L3QM RX rings (default 0)");
+		 "Enable Taurus DSU ACE hardware coherency on L3QM CPU RX rings (default 0)");
 
 bool rtl_ni_ace_tx;
-module_param_named(ace_tx, rtl_ni_ace_tx, bool, 0644);
+module_param_named(ace_tx, rtl_ni_ace_tx, bool, 0444);
 MODULE_PARM_DESC(ace_tx,
-		 "Skip CPU cache sync on Taurus DSU ACE DMA_LSO TX rings (default 0; unsafe with WFO)");
+		 "Enable Taurus DSU ACE hardware coherency on DMA_LSO CPU TX rings (default 0; unsafe with WFO)");
 
 static int rtl_ni_ace_coherent_set(const char *val,
 				   const struct kernel_param *kp)
@@ -231,9 +231,9 @@ static const struct kernel_param_ops rtl_ni_ace_coherent_ops = {
 	.set = rtl_ni_ace_coherent_set,
 	.get = rtl_ni_ace_coherent_get,
 };
-module_param_cb(ace_coherent, &rtl_ni_ace_coherent_ops, NULL, 0644);
+module_param_cb(ace_coherent, &rtl_ni_ace_coherent_ops, NULL, 0444);
 MODULE_PARM_DESC(ace_coherent,
-		 "Legacy toggle setting both ace_rx and ace_tx (default ace_rx=0, ace_tx=0)");
+		 "Legacy boot toggle setting both ace_rx and ace_tx (default ace_rx=0, ace_tx=0)");
 
 static int rtl_ni_tx_deepq_param_set(const char *val,
 				     const struct kernel_param *kp)
@@ -1091,10 +1091,17 @@ int rtl_ni_dma_start(struct rtl_ni_dma *dma)
 	}
 
 	/*
-	 * Route all ARM VPs through ACE Pattern 1 and enable global ACE mirror.
-	 * Keep Pattern 0 non-snooping (0) for PE0-owned Wi-Fi uplink VPs 9/10.
+	 * Keep Pattern 0 non-snooping (0) for PE0-owned Wi-Fi uplink VPs 9/10
+	 * and, when ace_tx=0 (default), also route ARM TX VPs {8,1,2,3} through
+	 * Pattern 0 so DMA_LSO does not emit unnecessary DSU ACE snoops while
+	 * ARM performs explicit dma_sync_single_for_device().
 	 */
-	writel(DMA_AXI_USER_SELECT_ALL_PAT1, base + DMA_AXI_USER_SELECT);
+	val = DMA_AXI_USER_SELECT_ALL_PAT1;
+	if (!READ_ONCE(rtl_ni_ace_tx)) {
+		for (i = 0; i < dma->num_rings; i++)
+			val &= ~DMA_AXI_USER_SEL_MASK(dma->rings[i].vp);
+	}
+	writel(val, base + DMA_AXI_USER_SELECT);
 	writel(0, base + DMA_AXI_USER_PATTERN0);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN1);
 	writel(DMA_AXI_USER_PATTERN1_INIT, base + DMA_AXI_USER_PATTERN2);

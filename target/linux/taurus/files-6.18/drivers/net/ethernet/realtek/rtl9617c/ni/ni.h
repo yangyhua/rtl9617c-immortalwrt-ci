@@ -18,6 +18,7 @@
 
 #include <linux/rtl9617c-wifi.h>
 
+#include "rtl9617c_ind.h"
 #include "rtl9617c_ni.h"
 #include "ni_te_flow.h"
 #include "rtl9617c_regs.h"
@@ -36,11 +37,12 @@
 #define RTL_NI_DMA_MASK			(RTL_NI_DMA_ENTRIES - 1)
 #define RTL_NI_DMA_BUF_SIZE		2048
 #define RTL_NI_DMA_HDR_LEN		16
-#define RTL_NI_TSO_SLOTS		16U
+#define RTL_NI_TSO_SLOTS		32U
 #define RTL_NI_TSO_MASK			(RTL_NI_TSO_SLOTS - 1)
+#define RTL_NI_TSO_GUARD		4U
 #define RTL_NI_TSO_BUF_SIZE		65536U
 #define RTL_NI_DMA_VP			8
-#define RTL_NI_DMA_GUARD		2
+#define RTL_NI_DMA_GUARD		4
 #define RTL_NI_TX_COPYBREAK		128U
 #define RTL_NI_TX_MAX_FRAGS		(MAX_SKB_FRAGS + 2)
 
@@ -337,6 +339,7 @@ struct rtl9617c_ni {
 	struct device *dev;
 	void __iomem *base;
 	struct regmap *regs;
+	struct rtl_ne_ind ind;
 	struct regmap *glb;
 	u32 reset_off;
 	void __iomem *reset;
@@ -462,7 +465,7 @@ bool rtl_ni_dma_ring_avail(const struct rtl_ni_dma_ring *ring,
 			   unsigned int needed);
 static inline bool rtl_ni_dma_ring_tso_avail(const struct rtl_ni_dma_ring *ring)
 {
-	return ring->tso_in_flight < RTL_NI_TSO_SLOTS;
+	return ring->tso_in_flight + RTL_NI_TSO_GUARD <= RTL_NI_TSO_SLOTS;
 }
 int rtl_ni_dma_prepare_skb(struct sk_buff *skb,
 			   const struct rtl9617c_ni_frame *frame,

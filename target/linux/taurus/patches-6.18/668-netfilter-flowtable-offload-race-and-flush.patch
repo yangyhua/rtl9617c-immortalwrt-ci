@@ -1,0 +1,76 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: fix HW flag publish race and teardown flush UAF
+
+Fix two flowtable offload concurrency races under heavy flow churn and
+frequent fw4 reload:
+
+1. In flow_offload_add(), set NF_FLOW_HW before publishing the flow into
+   flow_table->rhashtable so a concurrent GC pass cannot observe a hardware
+   offload flow with NF_FLOW_HW unset and free it without waiting for the
+   queued ADD work item, and guard the non-HW retirement branch in
+   nf_flow_offload_gc_step() with NF_FLOW_PENDING.
+
+2. In nf_flow_table_offload_flush_cleanup(), drain del_wq again after
+   nf_flow_table_gc_run() and retry while entries remain (e.g. if GFP_ATOMIC
+   allocation failed on the first GC pass and a later pass queued new del_wq
+   work), ensuring no in-flight work item can dereference flowtable after
+   nf_flow_table_free() returns.
+
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -369,6 +369,9 @@ int flow_offload_add(struct nf_flowtable
+ 	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
+ 	    nf_flow_neigh_changed(flow))
+ 		return -EAGAIN;
++
++	if (nf_flowtable_hw_offload(flow_table))
++		__set_bit(NF_FLOW_HW, &flow->flags);
+ 
+ 	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
+ 
+@@ -387,10 +390,8 @@ int flow_offload_add(struct nf_flowtable
+ 
+ 	nf_ct_refresh(flow->ct, NF_CT_DAY);
+ 
+-	if (nf_flowtable_hw_offload(flow_table)) {
+-		__set_bit(NF_FLOW_HW, &flow->flags);
++	if (nf_flowtable_hw_offload(flow_table))
+ 		nf_flow_offload_add(flow_table, flow);
+-	}
+ 
+ 	return 0;
+ }
+@@ -676,7 +677,8 @@ static void nf_flow_offload_gc_step(stru
+ 				 */
+ 				flow_offload_del(flow_table, flow);
+ 			}
+-		} else {
++		} else if (!test_and_set_bit(NF_FLOW_PENDING,
++					     &flow->flags)) {
+ 			flow_offload_del(flow_table, flow);
+ 		}
+ 	} else if (test_bit(NF_FLOW_CLOSING, &flow->flags) &&
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1371,10 +1371,19 @@ void nf_flow_offload_stats(struct nf_flo
+ 
+ void nf_flow_table_offload_flush_cleanup(struct nf_flowtable *flowtable)
+ {
+-	if (nf_flowtable_hw_offload(flowtable)) {
++	int retries = 16;
++
++	if (!nf_flowtable_hw_offload(flowtable))
++		return;
++
++	do {
+ 		flush_workqueue(nf_flow_offload_del_wq);
+ 		nf_flow_table_gc_run(flowtable);
+-	}
++		flush_workqueue(nf_flow_offload_del_wq);
++		if (!atomic_read(&flowtable->rhashtable.nelems))
++			break;
++		cond_resched();
++	} while (--retries > 0);
+ }
+ 
+ void nf_flow_table_offload_flush(struct nf_flowtable *flowtable)

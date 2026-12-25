@@ -383,13 +383,14 @@ void rtl_fe_ingress_lpb(u32 words[RTL_FE_LPB_WORDS], unsigned int source,
 			unsigned int destination);
 void rtl_fe_fdb_key(u32 words[RTL_FE_FDB_WORDS], const u8 *mac);
 
-int rtl_fe_indirect(struct rtl_fe *fe, unsigned int reg, u32 cmd);
 int rtl_fe_mask_write(struct rtl_fe *fe, unsigned int index,
 		      const u32 words[RTL_FE_MASK_WORDS]);
 int rtl_fe_mask_read(struct rtl_fe *fe, unsigned int index,
 		     u32 words[RTL_FE_MASK_WORDS]);
 void rtl_fe_dma_tables(struct rtl_fe *fe, u32 address, u32 address_high);
 void rtl_fe_cache_start(struct rtl_fe *fe);
+int rtl_fe_age_write_locked(struct rtl_fe *fe, unsigned int index,
+			    unsigned int age);
 int rtl_fe_age_write(struct rtl_fe *fe, unsigned int index, unsigned int age);
 int rtl_fe_age_read(struct rtl_fe *fe, unsigned int index, unsigned int *age);
 int rtl_fe_age_row_read(struct rtl_fe *fe, unsigned int row,
@@ -491,7 +492,6 @@ int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
 #define RTL_FE_ARB_MC_FIB_DATA0		0x1640
 #define RTL_FE_ARB_MC_FIB_DATA1		0x163c
 #define RTL_FE_ARB_MC_FIB_DATA2		0x1638
-#define RTL_FE_MCAST_POLL_COUNT		10000
 #define RTL_FE_MC_LDPID			0x1bU
 #define RTL_FE_MC_L3FE_LDPID		0x20U
 #define RTL_FE_MC_DPB_PATTERN		4U
@@ -544,7 +544,6 @@ int rtl_fe_fdb_command(struct rtl_fe *fe, unsigned int command,
 #define RTL_FE_DUAL_BYTES		(RTL_FE_DUAL_WORDS * 4)
 #define RTL_FE_DUAL_CMD			0x3548
 #define RTL_FE_DUAL_DATA(word)		(0x3588 - (word) * 4)
-#define RTL_FE_DUAL_POLL_COUNT		1000
 #define RTL_FE_DUAL_BUSY		BIT(31)
 #define RTL_FE_DUAL_WRITE		BIT(30)
 #define RTL_FE_DUAL_CMD_READ		0x80000000U

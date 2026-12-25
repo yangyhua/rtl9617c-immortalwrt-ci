@@ -251,26 +251,81 @@ static const struct rtl_ni_wifi_rx_cfg rtl_ni_wifi_rx_cfgs[RTL_NI_WIFI_RADIOS] =
 #define L2TE_CB_FREECNT_ENTRIES		16
 #define QM_RING_ADDR_MASK		(RTL_NI_QM_RING_SIZE - 1)
 
-static int rtl_ni_qm_table_write(struct rtl9617c_ni *ni, unsigned int reg,
-				 u32 index)
-{
-	return rtl_ne_table_write(ni->regs, reg, index);
-}
-
 static int rtl_ni_qm_port_map(struct rtl9617c_ni *ni, u32 index, u32 val)
 {
-	rtl_ni_write(ni, RTL_L2FE_ARB_PDPID_MAP_TBL_DATA,
-		     FIELD_PREP(RTL_L2FE_ARB_PDPID_MAP_PDPID, val));
-	return rtl_ni_qm_table_write(ni, RTL_L2FE_ARB_PDPID_MAP_TBL_ACCESS,
-				     index);
+	u32 data = FIELD_PREP(RTL_L2FE_ARB_PDPID_MAP_PDPID, val);
+
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_PDPID_MAP,
+				     RTL_L2FE_ARB_PDPID_MAP_TBL_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | index,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_L2FE_ARB_PDPID_MAP_TBL_DATA,
+				     &data, 1);
 }
 
 static int rtl_ni_qm_attribute(struct rtl9617c_ni *ni, unsigned int entry,
 			       u32 val)
 {
-	rtl_ni_write(ni, RTL_QM_AXI_ATTRIB_DATA0 - 4, 0);
-	rtl_ni_write(ni, RTL_QM_AXI_ATTRIB_DATA0, val);
-	return rtl_ni_qm_table_write(ni, RTL_QM_AXI_ATTRIB_ACCESS, entry);
+	u32 words[2] = { val, 0 };
+
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_QM_AXI_ATTRIB,
+				     RTL_QM_AXI_ATTRIB_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | entry,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_QM_AXI_ATTRIB_DATA0, words, 2);
+}
+
+static int rtl_ni_qm_elpb_write(struct rtl9617c_ni *ni, unsigned int ldpid,
+				u32 data0, u32 data1)
+{
+	u32 words[2] = { data0, data1 };
+
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_ELPB,
+				     RTL_L2FE_PLC_ELPB_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | ldpid,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_L2FE_PLC_ELPB_DATA0, words, 2);
+}
+
+static int rtl_ni_qm_cb_freecnt_write(struct rtl9617c_ni *ni,
+				      unsigned int port, u32 data)
+{
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L3TE_CB_FREECNT,
+				     RTL_TE_CB_PORT_FREECNT_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | port,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_TE_CB_PORT_FREECNT_DATA, &data, 1);
+}
+
+static int rtl_ni_qm_cb_voq_sel_write(struct rtl9617c_ni *ni, unsigned int voq,
+				      u32 profile)
+{
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L3TE_CB_VOQ_SEL,
+				     RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | voq,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_TE_CB_VOQ_THRSH_SELECT_DATA,
+				     &profile, 1);
+}
+
+static int rtl_ni_qm_cb_voq_prof_write(struct rtl9617c_ni *ni,
+				       unsigned int profile,
+				       u32 data0, u32 data1, u32 data2)
+{
+	u32 words[3] = { data0, data1, data2 };
+
+	return rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L3TE_CB_VOQ_PROF,
+				     RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
+				     RTL_NI_INDIRECT_ACCESS |
+				     RTL_NI_INDIRECT_WRITE | profile,
+				     RTL_NI_INDIRECT_BUSY,
+				     RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
+				     words, 3);
 }
 
 static void rtl_ni_qm_eq_cfg(struct rtl9617c_ni *ni, unsigned int eq,
@@ -379,18 +434,17 @@ static int rtl_ni_qm_pe_rx_program_locked(struct rtl9617c_ni *ni,
 		if (ret)
 			return ret;
 	}
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, RTL_L2FE_PLC_ELPB_STP_STATUS);
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid);
+	ret = rtl_ni_qm_elpb_write(ni, ldpid, RTL_L2FE_PLC_ELPB_STP_STATUS, 0);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, QM_PE_RX_EQ_BUFS) |
-		     RTL_TE_CB_FREECNT_CNT0_MSB |
-		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT1, QM_PE_RX_EQ_BUFS) |
-		     RTL_TE_CB_FREECNT_CNT1_MSB);
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS, cpu);
+	ret = rtl_ni_qm_cb_freecnt_write(ni, cpu,
+					 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+						    QM_PE_RX_EQ_BUFS) |
+					 RTL_TE_CB_FREECNT_CNT0_MSB |
+					 FIELD_PREP(RTL_TE_CB_FREECNT_CNT1,
+						    QM_PE_RX_EQ_BUFS) |
+					 RTL_TE_CB_FREECNT_CNT1_MSB);
 	if (ret)
 		return ret;
 	rtl_ni_rmw(ni, RTL_TE_CB_PORT_THRSH_SELECT0, 3U << (cpu * 2), 0);
@@ -399,10 +453,7 @@ static int rtl_ni_qm_pe_rx_program_locked(struct rtl9617c_ni *ni,
 		     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
 	for (voq = cpu * RTL_NI_QM_VOQS;
 	     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
-		rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, 0);
-		ret = rtl_ni_qm_table_write(ni,
-					    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-					    voq);
+		ret = rtl_ni_qm_cb_voq_sel_write(ni, voq, 0);
 		if (ret)
 			return ret;
 	}
@@ -720,9 +771,7 @@ static int rtl_ni_qm_wifi_radio_pool_init(struct rtl9617c_ni *ni,
 		if (ret)
 			return ret;
 	}
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, RTL_L2FE_PLC_ELPB_STP_STATUS);
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid);
+	ret = rtl_ni_qm_elpb_write(ni, ldpid, RTL_L2FE_PLC_ELPB_STP_STATUS, 0);
 	if (ret)
 		return ret;
 
@@ -732,22 +781,21 @@ static int rtl_ni_qm_wifi_radio_pool_init(struct rtl9617c_ni *ni,
 	rtl_ni_write(ni,
 		     RTL_TE_CB_PORT_GRPTHRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
 		     QM_CPU_BURST_UNLIMITED);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12));
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, push_bufs * 7 / 8) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, push_bufs * 6 / 8));
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
-				    voq_prof);
+	ret = rtl_ni_qm_cb_voq_prof_write(ni, voq_prof,
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH,
+						     push_bufs * 7 / 8) |
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH,
+						     push_bufs * 6 / 8),
+					  FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12),
+					  0);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, push_bufs) |
-		     RTL_TE_CB_FREECNT_CNT0_MSB |
-		     RTL_TE_CB_FREECNT_CNT1_MSB);
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS, cpu);
+	ret = rtl_ni_qm_cb_freecnt_write(ni, cpu,
+					 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+						    push_bufs) |
+					 RTL_TE_CB_FREECNT_CNT0_MSB |
+					 RTL_TE_CB_FREECNT_CNT1_MSB);
 	if (ret)
 		return ret;
 	rtl_ni_rmw(ni, RTL_TE_CB_PORT_THRSH_SELECT0, 3U << (cpu * 2),
@@ -757,10 +805,7 @@ static int rtl_ni_qm_wifi_radio_pool_init(struct rtl9617c_ni *ni,
 		     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
 	for (voq = cpu * RTL_NI_QM_VOQS;
 	     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
-		rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, voq_prof);
-		ret = rtl_ni_qm_table_write(ni,
-					    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-					    voq);
+		ret = rtl_ni_qm_cb_voq_sel_write(ni, voq, voq_prof);
 		if (ret)
 			return ret;
 	}
@@ -905,9 +950,7 @@ static int rtl_ni_qm_wifi_radio_program_locked(struct rtl9617c_ni *ni,
 		if (ret)
 			return ret;
 	}
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0, RTL_L2FE_PLC_ELPB_STP_STATUS);
-	rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS, ldpid);
+	ret = rtl_ni_qm_elpb_write(ni, ldpid, RTL_L2FE_PLC_ELPB_STP_STATUS, 0);
 	if (ret)
 		return ret;
 
@@ -917,22 +960,21 @@ static int rtl_ni_qm_wifi_radio_program_locked(struct rtl9617c_ni *ni,
 	rtl_ni_write(ni,
 		     RTL_TE_CB_PORT_GRPTHRSH_PROFILE(QM_WIFI_CREDIT_PROFILE),
 		     QM_CPU_BURST_UNLIMITED);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12));
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, push_bufs * 7 / 8) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, push_bufs * 6 / 8));
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
-				    voq_prof);
+	ret = rtl_ni_qm_cb_voq_prof_write(ni, voq_prof,
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH,
+						     push_bufs * 7 / 8) |
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH,
+						     push_bufs * 6 / 8),
+					  FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 12),
+					  0);
 	if (ret)
 		return ret;
 
-	rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-		     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, push_bufs) |
-		     RTL_TE_CB_FREECNT_CNT0_MSB |
-		     RTL_TE_CB_FREECNT_CNT1_MSB);
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS, cpu);
+	ret = rtl_ni_qm_cb_freecnt_write(ni, cpu,
+					 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+						    push_bufs) |
+					 RTL_TE_CB_FREECNT_CNT0_MSB |
+					 RTL_TE_CB_FREECNT_CNT1_MSB);
 	if (ret)
 		return ret;
 	rtl_ni_rmw(ni, RTL_TE_CB_PORT_THRSH_SELECT0, 3U << (cpu * 2),
@@ -942,10 +984,7 @@ static int rtl_ni_qm_wifi_radio_program_locked(struct rtl9617c_ni *ni,
 		     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
 	for (voq = cpu * RTL_NI_QM_VOQS;
 	     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
-		rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, voq_prof);
-		ret = rtl_ni_qm_table_write(ni,
-					    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-					    voq);
+		ret = rtl_ni_qm_cb_voq_sel_write(ni, voq, voq_prof);
 		if (ret)
 			return ret;
 	}
@@ -1173,14 +1212,22 @@ static int rtl_ni_qm_cpu_ingress(struct rtl9617c_ni *ni)
 	unsigned int c, i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(key); i++)
-		rtl_ni_write(ni, RTL_L2FE_CLE_IGR_KEY_DATA(i), key[i]);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_CLE_IGR_KEY_ACCESS, 0);
+	ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_CLE_KEY,
+				    RTL_L2FE_CLE_IGR_KEY_ACCESS,
+				    RTL_NI_INDIRECT_ACCESS |
+				    RTL_NI_INDIRECT_WRITE | 0,
+				    RTL_NI_INDIRECT_BUSY,
+				    RTL_L2FE_CLE_IGR_KEY_DATA(0),
+				    key, ARRAY_SIZE(key));
 	if (ret)
 		return ret;
-	for (i = 0; i < ARRAY_SIZE(fib); i++)
-		rtl_ni_write(ni, RTL_L2FE_CLE_IGR_FIB_DATA(i), fib[i]);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_CLE_IGR_FIB_ACCESS, 0);
+	ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_CLE_FIB,
+				    RTL_L2FE_CLE_IGR_FIB_ACCESS,
+				    RTL_NI_INDIRECT_ACCESS |
+				    RTL_NI_INDIRECT_WRITE | 0,
+				    RTL_NI_INDIRECT_BUSY,
+				    RTL_L2FE_CLE_IGR_FIB_DATA(0),
+				    fib, ARRAY_SIZE(fib));
 	if (ret)
 		return ret;
 
@@ -1192,11 +1239,8 @@ static int rtl_ni_qm_cpu_ingress(struct rtl9617c_ni *ni)
 			if (ret)
 				return ret;
 		}
-		rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA0,
-			     RTL_L2FE_PLC_ELPB_STP_STATUS);
-		rtl_ni_write(ni, RTL_L2FE_PLC_ELPB_DATA1, 0);
-		ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PLC_ELPB_ACCESS,
-					    cpu_port);
+		ret = rtl_ni_qm_elpb_write(ni, cpu_port,
+					   RTL_L2FE_PLC_ELPB_STP_STATUS, 0);
 		if (ret)
 			return ret;
 	}
@@ -1251,40 +1295,72 @@ static int rtl_ni_qm_ingress(struct rtl9617c_ni *ni, unsigned int port)
 			return ret;
 	}
 
-	rtl_ni_write(ni, RTL_L2FE_PP_IPPB_DATA,
-		     FIELD_PREP(RTL_L2FE_PP_IPPB_LSPID, port));
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PP_IPPB_ACCESS, port);
-	if (ret)
-		return ret;
-	for (i = 0; i < ARRAY_SIZE(ilpb); i++)
-		rtl_ni_write(ni, RTL_L2FE_PP_ILPB_DATA(i), ilpb[i]);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PP_ILPB_ACCESS, port);
-	if (ret)
-		return ret;
+	{
+		u32 ippb = FIELD_PREP(RTL_L2FE_PP_IPPB_LSPID, port);
+		u32 pkey[3] = {
+			~FIELD_PREP(RTL_L2FE_PONCLE_KEY0_LSPID, port),
+			~0U,
+			~0U,
+		};
+		u32 pfib[3] = {
+			0,
+			FIELD_PREP(RTL_L2FE_PONCLE_FIB1_FWD_ACT, 3) |
+			FIELD_PREP(RTL_L2FE_PONCLE_FIB1_FWD_ID, QM_CPU_PORT),
+			RTL_L2FE_PONCLE_FIB2_COS_ACT,
+		};
 
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA0,
-		     ~FIELD_PREP(RTL_L2FE_PONCLE_KEY0_LSPID, port));
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA1, ~0U);
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA2, ~0U);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PONCLE_KEY_ACCESS, port);
-	if (ret)
-		return ret;
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA0,
-		     (u32)~RTL_L2FE_PONCLE_KEY0_LSPID |
-		     FIELD_PREP(RTL_L2FE_PONCLE_KEY0_LSPID, port));
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA1, ~0U);
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_KEY_DATA2, ~0U);
-	ret = rtl_ni_qm_table_write(ni, RTL_L2FE_PONCLE_KEY_ACCESS,
-				    RTL_L2FE_PONCLE_KEY_TCAM_MASK | port);
-	if (ret)
-		return ret;
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_FIB_DATA0, 0);
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_FIB_DATA1,
-		     FIELD_PREP(RTL_L2FE_PONCLE_FIB1_FWD_ACT, 3) |
-		     FIELD_PREP(RTL_L2FE_PONCLE_FIB1_FWD_ID, QM_CPU_PORT));
-	rtl_ni_write(ni, RTL_L2FE_PONCLE_FIB_DATA2,
-		     RTL_L2FE_PONCLE_FIB2_COS_ACT);
-	return rtl_ni_qm_table_write(ni, RTL_L2FE_PONCLE_FIB_ACCESS, port);
+		ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_IPPB,
+					    RTL_L2FE_PP_IPPB_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | port,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PP_IPPB_DATA, &ippb, 1);
+		if (ret)
+			return ret;
+		ret = rtl_ne_ind_write_desc(&ni->ind,
+					    RTL_NE_IND_L2FE_ILPB,
+					    RTL_L2FE_PP_ILPB_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | port,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PP_ILPB_DATA0,
+					    ilpb, ARRAY_SIZE(ilpb));
+		if (ret)
+			return ret;
+
+		ret = rtl_ne_ind_write_desc(&ni->ind,
+					    RTL_NE_IND_L2FE_PONCLE_KEY,
+					    RTL_L2FE_PONCLE_KEY_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | port,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PONCLE_KEY_DATA0,
+					    pkey, 3);
+		if (ret)
+			return ret;
+		pkey[0] = (u32)~RTL_L2FE_PONCLE_KEY0_LSPID |
+			  FIELD_PREP(RTL_L2FE_PONCLE_KEY0_LSPID, port);
+		ret = rtl_ne_ind_write_desc(&ni->ind,
+					    RTL_NE_IND_L2FE_PONCLE_KEY,
+					    RTL_L2FE_PONCLE_KEY_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE |
+					    RTL_L2FE_PONCLE_KEY_TCAM_MASK |
+					    port,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_PONCLE_KEY_DATA0,
+					    pkey, 3);
+		if (ret)
+			return ret;
+		return rtl_ne_ind_write_desc(&ni->ind,
+					     RTL_NE_IND_L2FE_PONCLE_FIB,
+					     RTL_L2FE_PONCLE_FIB_ACCESS,
+					     RTL_NI_INDIRECT_ACCESS |
+					     RTL_NI_INDIRECT_WRITE | port,
+					     RTL_NI_INDIRECT_BUSY,
+					     RTL_L2FE_PONCLE_FIB_DATA0,
+					     pfib, 3);
+	}
 }
 
 /**
@@ -1368,15 +1444,11 @@ static int rtl_ni_qm_lan_deepq(struct rtl9617c_ni *ni)
 	rtl_ni_write(ni, RTL_TE_CB_PORT_GRPTHRSH_PROFILE(QM_LAN_DQ_CREDIT_PROFILE),
 		     QM_CPU_BURST_UNLIMITED);
 
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
-		     QM_VOQ_WEIGHT_LAN_DQ);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, low) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, mid) |
-		     QM_VOQ_THRSH_FLAGS_LAN_DQ);
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS,
-				    QM_LAN_DQ_VOQ_PROFILE);
+	ret = rtl_ni_qm_cb_voq_prof_write(ni, QM_LAN_DQ_VOQ_PROFILE,
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, low) |
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, mid) |
+					  QM_VOQ_THRSH_FLAGS_LAN_DQ,
+					  QM_VOQ_WEIGHT_LAN_DQ, 0);
 	if (ret)
 		return ret;
 
@@ -1400,22 +1472,19 @@ static int rtl_ni_qm_lan_deepq(struct rtl9617c_ni *ni)
 			   GENMASK(1, 0) << shift,
 			   QM_LAN_DQ_CREDIT_PROFILE << shift);
 
-		rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, QM_LAN_DQ_SRAM_BUFS) |
-			     RTL_TE_CB_FREECNT_CNT0_MSB |
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT1, count) |
-			     RTL_TE_CB_FREECNT_CNT1_MSB);
-		ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS,
-					    qm_port);
+		ret = rtl_ni_qm_cb_freecnt_write(ni, qm_port,
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+							    QM_LAN_DQ_SRAM_BUFS) |
+						 RTL_TE_CB_FREECNT_CNT0_MSB |
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT1,
+							    count) |
+						 RTL_TE_CB_FREECNT_CNT1_MSB);
 		if (ret)
 			return ret;
 
 		for (voq = voq_start; voq < voq_start + RTL_NI_QM_VOQS; voq++) {
-			rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA,
-				     QM_LAN_DQ_VOQ_PROFILE);
-			ret = rtl_ni_qm_table_write(ni,
-						    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-						    voq);
+			ret = rtl_ni_qm_cb_voq_sel_write(ni, voq,
+							 QM_LAN_DQ_VOQ_PROFILE);
 			if (ret)
 				return ret;
 		}
@@ -1450,9 +1519,13 @@ int rtl_ni_qm_tx_deepq_apply(struct rtl9617c_ni *ni, bool enable)
 			       FIELD_PREP(RTL_L2FE_ARB_PORT_DBUF_LDPID, id) |
 			       RTL_L2FE_ARB_PORT_DBUF_LSPID_VLD |
 			       FIELD_PREP(RTL_L2FE_ARB_PORT_DBUF_LSPID, 9);
-		rtl_ni_write(ni, RTL_L2FE_ARB_PORT_DBUF_DATA, dbuf);
-		ret = rtl_ni_qm_table_write(ni, RTL_L2FE_ARB_PORT_DBUF_ACCESS,
-					    id);
+		ret = rtl_ne_ind_write_desc(&ni->ind, RTL_NE_IND_L2FE_PORT_DBUF,
+					    RTL_L2FE_ARB_PORT_DBUF_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | id,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2FE_ARB_PORT_DBUF_DATA,
+					    &dbuf, 1);
 		if (ret)
 			return ret;
 	}
@@ -1499,14 +1572,12 @@ static int rtl_ni_qm_deepq(struct rtl9617c_ni *ni)
 	rtl_ni_write(ni, RTL_TE_CB_PORT_GRPTHRSH_PROFILE(3),
 		     QM_CPU_BURST_UNLIMITED);
 	rtl_ni_write(ni, RTL_TE_CB_PORT_THRSH_SELECT1, ~0U);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
-		     QM_VOQ_WEIGHT_LAN_DQ);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, low) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, count) |
-		     QM_VOQ_THRSH_FLAGS_LAN_DQ);
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS, 3);
+	ret = rtl_ni_qm_cb_voq_prof_write(ni, 3,
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, low) |
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH,
+						     count) |
+					  QM_VOQ_THRSH_FLAGS_LAN_DQ,
+					  QM_VOQ_WEIGHT_LAN_DQ, 0);
 	if (ret)
 		return ret;
 
@@ -1517,20 +1588,17 @@ static int rtl_ni_qm_deepq(struct rtl9617c_ni *ni)
 			     0x01010101);
 		rtl_ni_write(ni, RTL_QM_VOQ3_0_WEIGHT_RATIO_CFG(port) + 4,
 			     0x01010101);
-		rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, count) |
-			     RTL_TE_CB_FREECNT_CNT0_MSB |
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT1, count) |
-			     RTL_TE_CB_FREECNT_CNT1_MSB);
-		ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS,
-					    port);
+		ret = rtl_ni_qm_cb_freecnt_write(ni, port,
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+							    count) |
+						 RTL_TE_CB_FREECNT_CNT0_MSB |
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT1,
+							    count) |
+						 RTL_TE_CB_FREECNT_CNT1_MSB);
 		if (ret)
 			return ret;
 		for (voq = port * 8; voq < port * 8 + 8; voq++) {
-			rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, 3);
-			ret = rtl_ni_qm_table_write(ni,
-						    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-						    voq);
+			ret = rtl_ni_qm_cb_voq_sel_write(ni, voq, 3);
 			if (ret)
 				return ret;
 		}
@@ -1579,13 +1647,13 @@ static int rtl_ni_qm_cpu_credits(struct rtl9617c_ni *ni)
 	for (cpu = 0; cpu < ni->qm.num_rxq; cpu++) {
 		unsigned int eq_profile = RTL_NI_QM_EQ + cpu;
 
-		rtl_ni_write(ni, RTL_TE_CB_PORT_FREECNT_DATA,
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT0, RTL_NI_QM_EQ_BUFS) |
-			     RTL_TE_CB_FREECNT_CNT0_MSB |
-			     FIELD_PREP(RTL_TE_CB_FREECNT_CNT1, RTL_NI_QM_EQ_BUFS) |
-			     RTL_TE_CB_FREECNT_CNT1_MSB);
-		ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_PORT_FREECNT_ACCESS,
-					    cpu);
+		ret = rtl_ni_qm_cb_freecnt_write(ni, cpu,
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT0,
+							    RTL_NI_QM_EQ_BUFS) |
+						 RTL_TE_CB_FREECNT_CNT0_MSB |
+						 FIELD_PREP(RTL_TE_CB_FREECNT_CNT1,
+							    RTL_NI_QM_EQ_BUFS) |
+						 RTL_TE_CB_FREECNT_CNT1_MSB);
 		if (ret)
 			return ret;
 		select &= ~(3U << (cpu * 2));
@@ -1595,22 +1663,19 @@ static int rtl_ni_qm_cpu_credits(struct rtl9617c_ni *ni)
 			     FIELD_PREP(RTL_TE_CB_EQ_TH1, 12));
 		for (voq = cpu * RTL_NI_QM_VOQS;
 		     voq < (cpu + 1) * RTL_NI_QM_VOQS; voq++) {
-			rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_SELECT_DATA, 0);
-			ret = rtl_ni_qm_table_write(ni,
-						    RTL_TE_CB_VOQ_THRSH_SELECT_ACCESS,
-						    voq);
+			ret = rtl_ni_qm_cb_voq_sel_write(ni, voq, 0);
 			if (ret)
 				return ret;
 		}
 	}
 
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA2, 0);
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA1,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 3));
-	rtl_ni_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_DATA0,
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH, RTL_NI_QM_BUFS * 7 / 8) |
-		     FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH, RTL_NI_QM_BUFS * 6 / 8));
-	ret = rtl_ni_qm_table_write(ni, RTL_TE_CB_VOQ_THRSH_PROFILE_ACCESS, 0);
+	ret = rtl_ni_qm_cb_voq_prof_write(ni, 0,
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_HTH,
+						     RTL_NI_QM_BUFS * 7 / 8) |
+					  FIELD_PREP(RTL_TE_CB_VOQ_D0_LTH,
+						     RTL_NI_QM_BUFS * 6 / 8),
+					  FIELD_PREP(RTL_TE_CB_VOQ_D1_PRVT, 3),
+					  0);
 	if (ret)
 		return ret;
 
@@ -1915,6 +1980,7 @@ static void rtl_ni_qm_lan_dq_enable(struct rtl9617c_ni *ni, bool enable)
 int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 {
 	struct rtl_ni_qm *qm = &ni->qm;
+	bool ace_rx = READ_ONCE(rtl_ni_ace_rx);
 	unsigned int c, i;
 	u32 val;
 	int ret;
@@ -1958,6 +2024,7 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 		}
 		memset(rxq->ring, 0, RTL_NI_QM_RING_SIZE * RTL_NI_QM_VOQS);
 	}
+	dma_wmb();
 	rtl_ni_read(ni, RTL_QM_CPUEPP_FIFO_RDPTR(0));
 	rtl_ni_qm_axi_reorder(ni);
 
@@ -1984,8 +2051,10 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 						QM_EQ_CFG2_BUFSZ_2048) |
 				     RTL_QM_EQ_CFG2_CPU_EQ |
 				     FIELD_PREP(RTL_QM_EQ_CFG2_REFILL_THS, 24));
-			rtl_ni_write(ni, cfg + 12, QM_EQ_CFG_DESC);
-			rtl_ni_write(ni, cfg + 16, 2);
+			rtl_ni_write(ni, cfg + 12,
+				     ace_rx ? QM_EQ_CFG_DESC :
+					      QM_EQ_CFG3_NONCPU);
+			rtl_ni_write(ni, cfg + 16, ace_rx ? 2 : 0);
 		}
 	}
 
@@ -2032,7 +2101,8 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 	}
 	for (c = 0; c < qm->num_rxq; c++) {
 		ret = rtl_ni_qm_attribute(ni, QM_ATTRIBUTE_CPU_ENTRY + c,
-					  QM_ATTRIBUTE_CPU);
+					  ace_rx ? QM_ATTRIBUTE_CPU :
+						   QM_ATTRIBUTE_PE_NONACE);
 		if (ret)
 			return ret;
 	}
@@ -2130,10 +2200,16 @@ int rtl_ni_qm_start(struct rtl9617c_ni *ni)
 		goto err_drain;
 
 	for (i = 0; i < L2TE_CB_FREECNT_ENTRIES; i++) {
-		rtl_ni_write(ni, RTL_L2TE_CB_PORT_FREECNT_DATA,
-			     L2TE_CB_FREECNT_INIT);
-		ret = rtl_ni_qm_table_write(ni,
-					    RTL_L2TE_CB_PORT_FREECNT_ACCESS, i);
+		u32 freecnt = L2TE_CB_FREECNT_INIT;
+
+		ret = rtl_ne_ind_write_desc(&ni->ind,
+					    RTL_NE_IND_L2TE_CB_FREECNT,
+					    RTL_L2TE_CB_PORT_FREECNT_ACCESS,
+					    RTL_NI_INDIRECT_ACCESS |
+					    RTL_NI_INDIRECT_WRITE | i,
+					    RTL_NI_INDIRECT_BUSY,
+					    RTL_L2TE_CB_PORT_FREECNT_DATA,
+					    &freecnt, 1);
 		if (ret)
 			goto err_drain;
 	}

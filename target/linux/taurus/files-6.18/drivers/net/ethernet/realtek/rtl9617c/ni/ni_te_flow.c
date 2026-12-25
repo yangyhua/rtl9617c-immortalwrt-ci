@@ -175,16 +175,25 @@ static void te_policer_sentinel(u32 words[3])
 	te_policer_pack(&p, words);
 }
 
-static int te_wait_idle(struct rtl_te_flow *te, u32 acc)
+static enum rtl_ne_ind_chan te_ind_chan(u32 acc)
 {
-	unsigned int i;
-
-	for (i = 0; i < L3TE_IND_POLL_MAX; i++) {
-		if (!(te_read(te, acc) & L3TE_IND_BUSY))
-			return 0;
-		udelay(1);
+	switch (acc) {
+	case L3TE_POL_FLOW_ACC:
+		return RTL_NE_IND_L3TE_POL_FLOW;
+	case L3TE_POL_GRP_ACC:
+		return RTL_NE_IND_L3TE_POL_GRP;
+	case L3TE_POL_FLOW3_ACC:
+		return RTL_NE_IND_L3TE_POL_FLOW3;
+	case L3TE_WRED_AFGS_ACC:
+		return RTL_NE_IND_L3TE_WRED_AFGS;
+	case L3TE_WRED_PROF_ACC:
+		return RTL_NE_IND_L3TE_WRED_PROF;
+	case L3TE_WRED_SEL_ACC:
+		return RTL_NE_IND_L3TE_WRED_SEL;
+	default:
+		WARN_ON_ONCE(1);
+		return RTL_NE_IND_L3TE_WRED_SEL;
 	}
-	return -ETIMEDOUT;
 }
 
 /*
@@ -196,34 +205,16 @@ static int te_table_access(struct rtl_te_flow *te, u32 acc,
 			   unsigned int idx_bits, bool write, u32 idx,
 			   u32 *words, unsigned int count)
 {
-	unsigned int i;
-	u32 cmd;
-	int ret;
+	enum rtl_ne_ind_chan chan = te_ind_chan(acc);
+	u32 cmd = L3TE_IND_BUSY | (write ? L3TE_IND_WRITE : 0) |
+		  (idx & L3TE_IND_IDX_MASK(idx_bits));
 
-	ret = te_wait_idle(te, acc);
-	if (ret)
-		return ret;
-
-	if (write) {
-		for (i = 0; i < count; i++)
-			te_write(te, acc + 4u * (count - i), words[i]);
-		wmb(); /* flush data writes before triggering indirect access */
-	}
-
-	cmd = L3TE_IND_BUSY | (write ? L3TE_IND_WRITE : 0) |
-	      (idx & L3TE_IND_IDX_MASK(idx_bits));
-	te_write(te, acc, cmd);
-
-	ret = te_wait_idle(te, acc);
-	if (ret)
-		return ret;
-
-	if (!write) {
-		rmb(); /* order indirect read completion before data reads */
-		for (i = 0; i < count; i++)
-			words[i] = te_read(te, acc + 4u * (count - i));
-	}
-	return 0;
+	if (write)
+		return rtl_ne_ind_write_desc(te->ind, chan, acc, cmd,
+					     L3TE_IND_BUSY,
+					     acc + 4u * count, words, count);
+	return rtl_ne_ind_read_desc(te->ind, chan, acc, cmd, L3TE_IND_BUSY,
+				    acc + 4u * count, words, count);
 }
 
 static int te_pol_profile_read(struct rtl_te_flow *te, u32 acc,
@@ -339,9 +330,14 @@ static int te_bank_cfg_set(struct rtl_te_flow *te, u32 cfg_reg, u32 acc,
 static int te_policer_ready(struct rtl_te_flow *te)
 {
 	u32 val;
+	int ret = 0;
 
-	if (te->policer_ready)
+	if (READ_ONCE(te->policer_ready))
 		return 0;
+
+	mutex_lock(&te->glb_lock);
+	if (te->policer_ready)
+		goto out;
 
 	val = te_read(te, L3TE_TE_GLB_CTRL);
 	if (!(val & L3TE_TE_GLB_POLICER_EN)) {
@@ -349,8 +345,10 @@ static int te_policer_ready(struct rtl_te_flow *te)
 				   L3TE_TE_GLB_POLICER_EN,
 				   L3TE_TE_GLB_POLICER_EN);
 		val = te_read(te, L3TE_TE_GLB_CTRL);
-		if (!(val & L3TE_TE_GLB_POLICER_EN))
-			return -EIO;
+		if (!(val & L3TE_TE_GLB_POLICER_EN)) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 
 	val = te_read(te, L3TE_POL_GLB_CFG);
@@ -363,22 +361,18 @@ static int te_policer_ready(struct rtl_te_flow *te)
 	if ((val & L3TE_FE_POL_GLB_EN) != L3TE_FE_POL_GLB_EN)
 		te_write(te, L3TE_FE_POL_GLB_CFG, val | L3TE_FE_POL_GLB_EN);
 
-	te->policer_ready = true;
-	return 0;
+	WRITE_ONCE(te->policer_ready, true);
+out:
+	mutex_unlock(&te->glb_lock);
+	return ret;
 }
 
 int rtl_te_policer_ensure_ready(struct rtl_te_flow *te)
 {
-	unsigned long flags;
-	int ret;
-
 	if (!te || !te->regs)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
-	ret = te_policer_ready(te);
-	spin_unlock_irqrestore(&te->lock, flags);
-	return ret;
+	return te_policer_ready(te);
 }
 
 static int te_flow_alloc_locked(struct rtl_te_flow *te, u64 cir_bps,
@@ -483,9 +477,14 @@ static int te_flow_free_locked(struct rtl_te_flow *te, unsigned int idx)
 static int te_group_depth_ready(struct rtl_te_flow *te)
 {
 	u32 glb;
+	int ret = 0;
 
-	if (te->group64_ready)
+	if (READ_ONCE(te->group64_ready))
 		return 0;
+
+	mutex_lock(&te->glb_lock);
+	if (te->group64_ready)
+		goto out;
 
 	glb = te_read(te, L3TE_TE_GLB_CTRL);
 	if (!(glb & L3TE_TE_GLB_POL_GRP_64)) {
@@ -493,11 +492,15 @@ static int te_group_depth_ready(struct rtl_te_flow *te)
 				   L3TE_TE_GLB_POL_GRP_64,
 				   L3TE_TE_GLB_POL_GRP_64);
 		glb = te_read(te, L3TE_TE_GLB_CTRL);
-		if (!(glb & L3TE_TE_GLB_POL_GRP_64))
-			return -EIO;
+		if (!(glb & L3TE_TE_GLB_POL_GRP_64)) {
+			ret = -EIO;
+			goto out;
+		}
 	}
-	te->group64_ready = true;
-	return 0;
+	WRITE_ONCE(te->group64_ready, true);
+out:
+	mutex_unlock(&te->glb_lock);
+	return ret;
 }
 
 /*
@@ -1252,45 +1255,36 @@ static void te_hostpol_pm_ready(struct rtl_te_flow *te)
 {
 	u32 val, want;
 
-	if (te->pm_ready)
+	if (READ_ONCE(te->pm_ready))
 		return;
 
-	val = te_read(te, L3TE_PM_CTRL);
-	want = (val & ~((u32)(L3TE_PM_CTRL_DISABLE |
-			       L3TE_PM_CTRL_CNT0_EVT_SEL |
-			       L3TE_PM_CTRL_CNT0_ID_SEL))) |
-	       (u32)(L3TE_PM_CTRL_AUTO_CLR |
-		     L3TE_PM_CTRL_CNT1_EVT_SEL |
-		     L3TE_PM_CTRL_CNT1_ID_SEL);
-	if (want != val)
-		te_write(te, L3TE_PM_CTRL, want);
-	te->pm_ready = true;
+	mutex_lock(&te->glb_lock);
+	if (!te->pm_ready) {
+		val = te_read(te, L3TE_PM_CTRL);
+		want = (val & ~((u32)(L3TE_PM_CTRL_DISABLE |
+				       L3TE_PM_CTRL_CNT0_EVT_SEL |
+				       L3TE_PM_CTRL_CNT0_ID_SEL))) |
+		       (u32)(L3TE_PM_CTRL_AUTO_CLR |
+			     L3TE_PM_CTRL_CNT1_EVT_SEL |
+			     L3TE_PM_CTRL_CNT1_ID_SEL);
+		if (want != val)
+			te_write(te, L3TE_PM_CTRL, want);
+		WRITE_ONCE(te->pm_ready, true);
+	}
+	mutex_unlock(&te->glb_lock);
 }
 
 static int te_hostpol_mib_read(struct rtl_te_flow *te, unsigned int idx,
 			       u32 data[L3TE_POL_MIB_WORDS])
 {
-	unsigned int i;
-	int ret;
-
 	te_hostpol_pm_ready(te);
 
-	ret = te_wait_idle(te, L3TE_POL_MIB_ACC);
-	if (ret)
-		return ret;
-
-	wmb(); /* order prior accesses before triggering MIB read */
-	te_write(te, L3TE_POL_MIB_ACC,
-		 L3TE_IND_BUSY |
-		 (idx & L3TE_IND_IDX_MASK(L3TE_POL_MIB_IDX_BITS)));
-	ret = te_wait_idle(te, L3TE_POL_MIB_ACC);
-	if (ret)
-		return ret;
-
-	rmb(); /* order MIB read completion before reading data words */
-	for (i = 0; i < L3TE_POL_MIB_WORDS; i++)
-		data[i] = te_read(te, L3TE_POL_MIB_DATA(i));
-	return 0;
+	return rtl_ne_ind_read_asc(te->ind, RTL_NE_IND_L3TE_PM,
+				   L3TE_POL_MIB_ACC,
+				   L3TE_IND_BUSY |
+				   (idx & L3TE_IND_IDX_MASK(L3TE_POL_MIB_IDX_BITS)),
+				   L3TE_IND_BUSY, L3TE_POL_MIB_DATA(0),
+				   data, L3TE_POL_MIB_WORDS);
 }
 
 /*
@@ -1626,24 +1620,20 @@ static void te_audit_sync_bank_cfg_locked(struct rtl_te_flow *te)
 static int te_audit_program_pol2(struct rtl_te_flow *te)
 {
 	u32 sentinel[3];
-	unsigned long flags;
 	unsigned int slot;
 	int ret;
 
-	spin_lock_irqsave(&te->lock, flags);
 	ret = te_group_depth_ready(te);
 	if (!ret)
 		ret = te_policer_ready(te);
-	if (!ret)
-		te_hostpol_pm_ready(te);
-	spin_unlock_irqrestore(&te->lock, flags);
 	if (ret)
 		return ret;
+	te_hostpol_pm_ready(te);
 
 	for (slot = 0; slot < L3TE_POL_GRP_SLOTS; slot++) {
 		u32 kbps = 0;
 
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		if (!test_bit(slot, te->group_slots)) {
 			if (slot > 0 && slot < RTL_TE_AUDIT_GROUPS)
 				kbps = te->audit[slot].ul_kbps;
@@ -1651,7 +1641,7 @@ static int te_audit_program_pol2(struct rtl_te_flow *te)
 				kbps = te->audit[slot - RTL_TE_AUDIT_GROUPS].dl_kbps;
 			ret = te_audit_program_slot_locked(te, slot, kbps);
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		if (ret)
 			return ret;
 		cond_resched();
@@ -1659,13 +1649,16 @@ static int te_audit_program_pol2(struct rtl_te_flow *te)
 
 	/* Ensure POL1 dummy sentinel slot is unlimited when pol1_dummy mode is used. */
 	te_policer_sentinel(sentinel);
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_pol_profile_write(te, L3TE_POL_FLOW_ACC,
 				   L3TE_POL_FLOW_IDX_BITS,
 				   RTL_TE_AUDIT_DUMMY_POL1, sentinel);
-	if (!ret)
+	mutex_unlock(&te->pol_flow_lock);
+	if (!ret) {
+		mutex_lock(&te->pol_grp_lock);
 		te_audit_sync_bank_cfg_locked(te);
-	spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
+	}
 	return ret;
 }
 
@@ -1713,18 +1706,17 @@ static int te_audit_mib_sample_group_locked(struct rtl_te_flow *te,
 static int te_audit_mib_sample_groups(struct rtl_te_flow *te, bool discard,
 				      bool force)
 {
-	unsigned long flags;
 	unsigned int g;
 	int ret = 0;
 
 	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		if (!force && !te->audit_enabled) {
-			spin_unlock_irqrestore(&te->lock, flags);
+			mutex_unlock(&te->pol_grp_lock);
 			return 0;
 		}
 		ret = te_audit_mib_sample_group_locked(te, g, discard);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		if (ret)
 			return ret;
 		cond_resched();
@@ -1760,7 +1752,6 @@ bool rtl_te_audit_use_pol1_dummy(struct rtl_te_flow *te)
 
 int rtl_te_audit_set_enabled(struct rtl_te_flow *te, bool enable)
 {
-	unsigned long flags;
 	bool was_enabled;
 	int ret = 0;
 
@@ -1776,17 +1767,17 @@ int rtl_te_audit_set_enabled(struct rtl_te_flow *te, bool enable)
 				/* Drain stale hardware MIB counts only on false -> true transition. */
 				te_audit_mib_sample_groups(te, true, true);
 			}
-			spin_lock_irqsave(&te->lock, flags);
+			mutex_lock(&te->pol_grp_lock);
 			WRITE_ONCE(te->audit_enabled, true);
-			spin_unlock_irqrestore(&te->lock, flags);
+			mutex_unlock(&te->pol_grp_lock);
 			schedule_delayed_work(&te->audit_poll_work,
 					      msecs_to_jiffies(RTL_TE_AUDIT_POLL_SEC * 1000u));
 		}
 	} else {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		was_enabled = te->audit_enabled;
 		WRITE_ONCE(te->audit_enabled, false);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		cancel_delayed_work_sync(&te->audit_poll_work);
 		if (was_enabled)
 			te_audit_mib_sample_groups(te, false, true);
@@ -1797,21 +1788,18 @@ int rtl_te_audit_set_enabled(struct rtl_te_flow *te, bool enable)
 
 int rtl_te_audit_set_label(struct rtl_te_flow *te, u8 grp, const char *label)
 {
-	unsigned long flags;
-
 	if (!te || grp == 0 || grp >= RTL_TE_AUDIT_GROUPS || !label)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	strscpy(te->audit[grp].label, label, RTL_TE_AUDIT_LABEL_LEN);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	return 0;
 }
 
 int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 			  u32 ul_kbps, u32 dl_kbps)
 {
-	unsigned long flags;
 	u32 old_ul, old_dl;
 	int ret;
 
@@ -1822,13 +1810,12 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 		return -EINVAL;
 
 	mutex_lock(&te->audit_ctl_lock);
-	spin_lock_irqsave(&te->lock, flags);
 	ret = te_group_depth_ready(te);
 	if (!ret)
 		ret = te_policer_ready(te);
-	if (!ret)
-		te_hostpol_pm_ready(te);
 	if (!ret) {
+		te_hostpol_pm_ready(te);
+		mutex_lock(&te->pol_grp_lock);
 		old_ul = te->audit[grp].ul_kbps;
 		old_dl = te->audit[grp].dl_kbps;
 		ret = te_audit_program_slot_locked(te, grp, ul_kbps);
@@ -1844,15 +1831,14 @@ int rtl_te_audit_set_rate(struct rtl_te_flow *te, u8 grp,
 			te->audit[grp].dl_kbps = dl_kbps;
 			te_audit_sync_bank_cfg_locked(te);
 		}
+		mutex_unlock(&te->pol_grp_lock);
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
 	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
 
 int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 {
-	unsigned long flags;
 	unsigned int g;
 	int ret = 0;
 
@@ -1861,9 +1847,9 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 
 	mutex_lock(&te->audit_ctl_lock);
 	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		if (!te->audit[g].ul_kbps && !te->audit[g].dl_kbps) {
-			spin_unlock_irqrestore(&te->lock, flags);
+			mutex_unlock(&te->pol_grp_lock);
 			continue;
 		}
 		if (!test_bit(g, te->group_slots)) {
@@ -1880,12 +1866,12 @@ int rtl_te_audit_clear_rates(struct rtl_te_flow *te)
 		}
 		te->audit[g].ul_kbps = 0;
 		te->audit[g].dl_kbps = 0;
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		cond_resched();
 	}
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	te_audit_sync_bank_cfg_locked(te);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	mutex_unlock(&te->audit_ctl_lock);
 	return ret;
 }
@@ -1900,7 +1886,6 @@ int rtl_te_audit_mib_sample(struct rtl_te_flow *te)
 
 int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 {
-	unsigned long flags;
 	unsigned int g;
 	int ret = 0;
 
@@ -1913,7 +1898,7 @@ int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 		ret = te_audit_mib_sample_groups(te, true, false);
 		if (ret)
 			return ret;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
 			te->audit[g].ul_pkts = 0;
 			te->audit[g].ul_bytes = 0;
@@ -1922,11 +1907,11 @@ int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 			te->audit[g].ul_drop_pkts = 0;
 			te->audit[g].dl_drop_pkts = 0;
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		return 0;
 	}
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	if (te->audit_enabled)
 		ret = te_audit_mib_sample_group_locked(te, (unsigned int)grp, true);
 	if (!ret) {
@@ -1937,7 +1922,7 @@ int rtl_te_audit_mib_clear(struct rtl_te_flow *te, int grp)
 		te->audit[grp].ul_drop_pkts = 0;
 		te->audit[grp].dl_drop_pkts = 0;
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	return ret;
 }
 
@@ -2002,29 +1987,28 @@ static void te_port_pol3_sync_bank0_locked(struct rtl_te_flow *te)
 static int te_port_pol3_bank0_init(struct rtl_te_flow *te)
 {
 	u32 sentinel[3];
-	unsigned long flags;
 	unsigned int idx;
-	int ret;
+	int ret = 0;
 
 	if (READ_ONCE(te->pol3_bank0_inited))
 		return 0;
 
 	te_policer_sentinel(sentinel);
-	for (idx = 0; idx < L3TE_POL_BANK_SLOTS; idx++) {
-		spin_lock_irqsave(&te->lock, flags);
-		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
-					   L3TE_POL_FLOW3_IDX_BITS, idx,
-					   sentinel);
-		spin_unlock_irqrestore(&te->lock, flags);
-		if (ret)
-			return ret;
-		cond_resched();
+	mutex_lock(&te->pol_port3_lock);
+	if (!te->pol3_bank0_inited) {
+		for (idx = 0; idx < L3TE_POL_BANK_SLOTS; idx++) {
+			ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
+						   L3TE_POL_FLOW3_IDX_BITS, idx,
+						   sentinel);
+			if (ret)
+				break;
+			cond_resched();
+		}
+		if (!ret)
+			WRITE_ONCE(te->pol3_bank0_inited, true);
 	}
-
-	spin_lock_irqsave(&te->lock, flags);
-	WRITE_ONCE(te->pol3_bank0_inited, true);
-	spin_unlock_irqrestore(&te->lock, flags);
-	return 0;
+	mutex_unlock(&te->pol_port3_lock);
+	return ret;
 }
 
 int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
@@ -2034,18 +2018,15 @@ int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
 	unsigned int slot = RTL_TE_PORT_POL3_BASE + port_id;
 	u64 eff_cir = 0, eff_pir = 0;
 	u32 words[3], eff_cbs = 0;
-	unsigned long flags;
 	int ret;
 
 	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
 		return -EINVAL;
 
 	if (enable) {
-		spin_lock_irqsave(&te->lock, flags);
 		ret = te_group_depth_ready(te);
 		if (!ret)
 			ret = te_policer_ready(te);
-		spin_unlock_irqrestore(&te->lock, flags);
 		if (ret)
 			return ret;
 
@@ -2056,7 +2037,7 @@ int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
 		te_port_pol3_pack_1000(cir_kbps, pir_kbps, burst_bytes, words,
 				       &eff_cir, &eff_pir, &eff_cbs);
 
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_port3_lock);
 		ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
 					   L3TE_POL_FLOW3_IDX_BITS, slot,
 					   words);
@@ -2068,14 +2049,14 @@ int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
 			te->port_pol3[port_id].cbs = eff_cbs;
 			te_port_pol3_sync_bank0_locked(te);
 		}
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_port3_lock);
 		return ret;
 	}
 
 	te_policer_sentinel(words);
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_port3_lock);
 	if (!te->port_pol3[port_id].active) {
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_port3_lock);
 		return 0;
 	}
 	ret = te_pol_profile_write(te, L3TE_POL_FLOW3_ACC,
@@ -2085,22 +2066,21 @@ int rtl_te_port_pol3_set(struct rtl_te_flow *te, unsigned int port_id,
 		       sizeof(te->port_pol3[port_id]));
 		te_port_pol3_sync_bank0_locked(te);
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_port3_lock);
 	return ret;
 }
 
 int rtl_te_port_pol3_slot(struct rtl_te_flow *te, unsigned int port_id,
 			  u8 *slot)
 {
-	unsigned long flags;
 	bool active;
 
 	if (!te || !slot || port_id >= RTL_TE_PORT_POL3_SLOTS)
 		return -ENOENT;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_port3_lock);
 	active = te->port_pol3[port_id].active;
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_port3_lock);
 	if (!active)
 		return -ENOENT;
 
@@ -2115,7 +2095,6 @@ int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
 	unsigned int hw_slot = RTL_TE_PORT_POL3_BASE + port_id;
 	struct rtl_te_policer_profile p;
 	u32 words[3], bank_type;
-	unsigned long flags;
 	int ret = 0;
 
 	if (type)
@@ -2134,7 +2113,7 @@ int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
 	if (!te || !te->regs || port_id >= RTL_TE_PORT_POL3_SLOTS)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_port3_lock);
 	bank_type = te_read(te, L3TE_POL_FLOW3_CFG(hw_slot)) & L3TE_POL_CFG_TYPE;
 	if (bank_type && te->port_pol3[port_id].active) {
 		ret = te_pol_profile_read(te, L3TE_POL_FLOW3_ACC,
@@ -2156,24 +2135,23 @@ int rtl_te_port_pol3_read(struct rtl_te_flow *te, unsigned int port_id,
 				*slot = hw_slot;
 		}
 	}
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_port3_lock);
 	return ret;
 }
 
 int rtl_te_policer_alloc(struct rtl_te_flow *te, u64 cir_bps, u64 pir_bps,
 			 u32 cbs_bytes, u32 pbs_bytes, u8 *slot)
 {
-	unsigned long flags;
 	unsigned int idx;
 	int ret;
 
 	if (!te || !slot)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_flow_alloc_locked(te, cir_bps, pir_bps, cbs_bytes, pbs_bytes,
 				   &idx);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	if (ret)
 		return ret;
 
@@ -2184,30 +2162,28 @@ int rtl_te_policer_alloc(struct rtl_te_flow *te, u64 cir_bps, u64 pir_bps,
 int rtl_te_policer_update(struct rtl_te_flow *te, u8 slot, u64 cir_bps,
 			  u64 pir_bps, u32 cbs_bytes, u32 pbs_bytes)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_flow_update_locked(te, slot, cir_bps, pir_bps, cbs_bytes,
 				    pbs_bytes);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	return ret;
 }
 
 int rtl_te_policer_free(struct rtl_te_flow *te, u8 slot)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_flow_free_locked(te, slot);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	return ret;
 }
 
@@ -2215,17 +2191,16 @@ int rtl_te_policer_group_alloc(struct rtl_te_flow *te, u64 cir_bps,
 			       u64 pir_bps, u32 cbs_bytes, u32 pbs_bytes,
 			       u8 *slot)
 {
-	unsigned long flags;
 	unsigned int idx;
 	int ret;
 
 	if (!te || !slot)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	ret = te_group_alloc_locked(te, cir_bps, pir_bps, cbs_bytes, pbs_bytes,
 				    &idx);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	if (ret)
 		return ret;
 
@@ -2236,37 +2211,34 @@ int rtl_te_policer_group_alloc(struct rtl_te_flow *te, u64 cir_bps,
 int rtl_te_policer_group_update(struct rtl_te_flow *te, u8 slot, u64 cir_bps,
 				u64 pir_bps, u32 cbs_bytes, u32 pbs_bytes)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	ret = te_group_update_locked(te, slot, cir_bps, pir_bps, cbs_bytes,
 				     pbs_bytes);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	return ret;
 }
 
 int rtl_te_policer_group_free(struct rtl_te_flow *te, u8 slot)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_grp_lock);
 	ret = te_group_free_locked(te, slot);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 	return ret;
 }
 
 int rtl_te_wred_profile_write(struct rtl_te_flow *te, u8 profile,
 			      const u32 words[8])
 {
-	unsigned long flags;
 	u32 tmp[L3TE_WRED_PROF_WORDS];
 	int ret;
 
@@ -2274,32 +2246,30 @@ int rtl_te_wred_profile_write(struct rtl_te_flow *te, u8 profile,
 		return -EINVAL;
 
 	memcpy(tmp, words, sizeof(tmp));
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->wred_lock);
 	ret = te_table_access(te, L3TE_WRED_PROF_ACC, L3TE_WRED_PROF_IDX_BITS,
 			      true, profile, tmp, L3TE_WRED_PROF_WORDS);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->wred_lock);
 	return ret;
 }
 
 int rtl_te_wred_profile_read(struct rtl_te_flow *te, u8 profile, u32 words[8])
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te || !words || profile >= L3TE_WRED_PROFILES)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->wred_lock);
 	ret = te_table_access(te, L3TE_WRED_PROF_ACC, L3TE_WRED_PROF_IDX_BITS,
 			      false, profile, words, L3TE_WRED_PROF_WORDS);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->wred_lock);
 	return ret;
 }
 
 int rtl_te_wred_bind_field(struct rtl_te_flow *te, u8 queue, u8 field,
 			   u8 profile)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te || queue >= L3TE_WRED_QUEUES || profile >= L3TE_WRED_PROFILES)
@@ -2307,9 +2277,9 @@ int rtl_te_wred_bind_field(struct rtl_te_flow *te, u8 queue, u8 field,
 	if (field >= L3TE_WRED_SEL_FIELDS)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->wred_lock);
 	ret = te_wred_sel_update_locked(te, queue, field, profile);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->wred_lock);
 	return ret;
 }
 
@@ -2704,15 +2674,13 @@ int rtl_te_dos_set(struct rtl_te_flow *te, bool enable)
 void rtl_te_flow_set_sync(struct rtl_te_flow *te, void (*sync)(void *data),
 			  void *data)
 {
-	unsigned long flags;
-
 	if (!te)
 		return;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	te->hostpol_sync = sync;
 	te->hostpol_sync_data = data;
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 }
 
 int rtl_te_hostpol_add_vmeter(struct rtl_te_flow *te,
@@ -2722,18 +2690,17 @@ int rtl_te_hostpol_add_vmeter(struct rtl_te_flow *te,
 {
 	void (*sync_cb)(void *data);
 	void *sync_data;
-	unsigned long flags;
 	int ret;
 
 	if (!te || !mac)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_add_locked(te, mac, ingress_kbps, egress_kbps,
 				    ingress_vmeter, egress_vmeter);
 	sync_cb = te->hostpol_sync;
 	sync_data = te->hostpol_sync_data;
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	if (!ret && sync_cb)
 		sync_cb(sync_data);
 	return ret;
@@ -2753,17 +2720,16 @@ int rtl_te_hostpol_del(struct rtl_te_flow *te,
 {
 	void (*sync_cb)(void *data);
 	void *sync_data;
-	unsigned long flags;
 	int ret;
 
 	if (!te || !mac)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_del_locked(te, mac);
 	sync_cb = te->hostpol_sync;
 	sync_data = te->hostpol_sync_data;
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	if (!ret && sync_cb)
 		sync_cb(sync_data);
 	return ret;
@@ -2773,7 +2739,6 @@ int rtl_te_hostpol_lookup_ex(struct rtl_te_flow *te,
 			     const u8 mac[RTL_TE_HOSTPOL_ALEN], u8 dir,
 			     u8 *slot, bool *rate_limited)
 {
-	unsigned long flags;
 	bool limited = false;
 	u16 pol1 = 0;
 	int ret;
@@ -2781,9 +2746,9 @@ int rtl_te_hostpol_lookup_ex(struct rtl_te_flow *te,
 	if (!te || !mac || !slot)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_lookup_locked(te, mac, dir, &pol1, &limited);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 
 	if (ret)
 		return ret;
@@ -2802,30 +2767,28 @@ int rtl_te_hostpol_lookup(struct rtl_te_flow *te,
 int rtl_te_hostpol_mib_raw(struct rtl_te_flow *te, u8 entry, u8 dir,
 			   struct rtl_te_hostpol_mib *mib)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te || !mib)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_mib_raw_locked(te, entry, dir, mib);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	return ret;
 }
 
 int rtl_te_hostpol_mib_get(struct rtl_te_flow *te, u8 entry, u64 *rx, u64 *tx)
 {
-	unsigned long flags;
 	u64 r = 0, t = 0;
 	int ret;
 
 	if (!te || !rx || !tx)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_mib_get_locked(te, entry, &r, &t);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 
 	if (ret)
 		return ret;
@@ -2836,15 +2799,14 @@ int rtl_te_hostpol_mib_get(struct rtl_te_flow *te, u8 entry, u64 *rx, u64 *tx)
 
 int rtl_te_hostpol_mib_clear(struct rtl_te_flow *te, u8 entry)
 {
-	unsigned long flags;
 	int ret;
 
 	if (!te)
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_mib_clear_locked(te, entry);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	return ret;
 }
 
@@ -3025,8 +2987,7 @@ static int te_cmd_wred_prof(struct rtl_te_flow *te, char **tok,
 static int te_cmd_wred_ctrl(struct rtl_te_flow *te, char **tok,
 			    unsigned int ntok)
 {
-	unsigned long flags;
-	u32 ena, ecn = 0, val, arb;
+	u32 ena, ecn = 0, val;
 
 	if (ntok != 1 && ntok != 2)
 		return -EINVAL;
@@ -3035,9 +2996,10 @@ static int te_cmd_wred_ctrl(struct rtl_te_flow *te, char **tok,
 	if (ntok == 2 && (te_parse_u32(tok[1], &ecn) || ecn > 1))
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
 	if (ena)
 		te_hostpol_pm_ready(te);
+
+	mutex_lock(&te->glb_lock);
 	val = 0;
 	if (ena)
 		val |= L3TE_GLB_CTRL_WRED_EN;
@@ -3049,20 +3011,16 @@ static int te_cmd_wred_ctrl(struct rtl_te_flow *te, char **tok,
 			   L3TE_GLB_CTRL_WRED_ECN_EN |
 			   (ena ? L3TE_GLB_CTRL_CM_SEL_PIE : 0U), val);
 
-	arb = te_read(te, L3TE_L2FE_ARB_CTRL);
-	if (ecn)
-		arb |= L3TE_L2FE_ARB_CTRL_IP_ECN_EN;
-	else
-		arb &= ~L3TE_L2FE_ARB_CTRL_IP_ECN_EN;
-	te_write(te, L3TE_L2FE_ARB_CTRL, arb);
-	spin_unlock_irqrestore(&te->lock, flags);
+	regmap_update_bits(te->regs, L3TE_L2FE_ARB_CTRL,
+			   L3TE_L2FE_ARB_CTRL_IP_ECN_EN,
+			   ecn ? L3TE_L2FE_ARB_CTRL_IP_ECN_EN : 0U);
+	mutex_unlock(&te->glb_lock);
 	return 0;
 }
 
 static int te_cmd_wred_cfg(struct rtl_te_flow *te, char **tok,
 			   unsigned int ntok)
 {
-	unsigned long flags;
 	u32 fast_decay, weight, sel_worst = 0, val;
 
 	if (ntok != 2 && ntok != 3)
@@ -3074,7 +3032,7 @@ static int te_cmd_wred_cfg(struct rtl_te_flow *te, char **tok,
 	if (ntok == 3 && (te_parse_u32(tok[2], &sel_worst) || sel_worst > 1))
 		return -EINVAL;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->wred_lock);
 	val = te_read(te, L3TE_WRED_CTRL);
 	val &= ~(L3TE_WRED_CTRL_FAST_DECAY | L3TE_WRED_CTRL_AFGS_WEIGHT |
 		 L3TE_WRED_CTRL_AFGS_SEL_WORST);
@@ -3084,14 +3042,13 @@ static int te_cmd_wred_cfg(struct rtl_te_flow *te, char **tok,
 	if (sel_worst)
 		val |= L3TE_WRED_CTRL_AFGS_SEL_WORST;
 	te_write(te, L3TE_WRED_CTRL, val);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->wred_lock);
 	return 0;
 }
 
 static int te_cmd_wred_afgs(struct rtl_te_flow *te, char **tok,
 			    unsigned int ntok)
 {
-	unsigned long flags;
 	u32 idx, depth, depth_eq1 = 0, word;
 	int ret;
 
@@ -3107,10 +3064,10 @@ static int te_cmd_wred_afgs(struct rtl_te_flow *te, char **tok,
 		return -EINVAL;
 
 	word = depth | (depth_eq1 << L3TE_WRED_AFGS_EQ1_SHIFT);
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->wred_lock);
 	ret = te_table_access(te, L3TE_WRED_AFGS_ACC, L3TE_WRED_AFGS_IDX_BITS,
 			      true, idx, &word, 1);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->wred_lock);
 	return ret;
 }
 
@@ -3142,7 +3099,6 @@ static int te_cmd_wred_dump(struct rtl_te_flow *te, char **tok,
 
 static int te_cmd_pie(struct rtl_te_flow *te, char **tok, unsigned int ntok)
 {
-	unsigned long flags;
 	u32 port, value;
 
 	if (ntok != 2)
@@ -3157,9 +3113,9 @@ static int te_cmd_pie(struct rtl_te_flow *te, char **tok, unsigned int ntok)
 	 * directly and per-bit field masks are undocumented, so pass through
 	 * the operator-supplied value verbatim.
 	 */
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->glb_lock);
 	te_write(te, L3TE_PIE_WRED_PORT_EN(port), value);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->glb_lock);
 	return 0;
 }
 
@@ -3245,22 +3201,31 @@ static void te_dump_slots(struct seq_file *s, struct rtl_te_flow *te)
 	u32 glb, pol_cfg, fe_pol_cfg, wred_ctrl, arb_ctrl;
 	u32 pm_pkts, pm_pol_drop, pm_tail_drop;
 	u32 pm_wred_y_drop, pm_wred_g_drop, pm_ce;
-	unsigned long flags;
+	bool g64, pol_rdy;
 	unsigned int i;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	memcpy(flow_bm, te->flow_slots, sizeof(flow_bm));
-	memcpy(group_bm, te->group_slots, sizeof(group_bm));
 	for (i = 0; i < ARRAY_SIZE(cfg); i++)
 		cfg[i] = te_read(te, L3TE_POL_FLOW_CFG(i * L3TE_POL_BANK_SLOTS));
+	mutex_unlock(&te->pol_flow_lock);
+
+	mutex_lock(&te->pol_grp_lock);
+	memcpy(group_bm, te->group_slots, sizeof(group_bm));
 	for (i = 0; i < ARRAY_SIZE(gcfg); i++)
 		gcfg[i] = te_read(te, L3TE_POL_GRP_CFG(i * L3TE_POL_BANK_SLOTS));
+	mutex_unlock(&te->pol_grp_lock);
+
+	mutex_lock(&te->wred_lock);
+	wred_ctrl = te_read(te, L3TE_WRED_CTRL);
+	mutex_unlock(&te->wred_lock);
+
+	mutex_lock(&te->glb_lock);
 	for (i = 0; i < ARRAY_SIZE(pie); i++)
 		pie[i] = te_read(te, L3TE_PIE_WRED_PORT_EN(i));
 	glb = te_read(te, L3TE_TE_GLB_CTRL);
 	pol_cfg = te_read(te, L3TE_POL_GLB_CFG);
 	fe_pol_cfg = te_read(te, L3TE_FE_POL_GLB_CFG);
-	wred_ctrl = te_read(te, L3TE_WRED_CTRL);
 	arb_ctrl = te_read(te, L3TE_L2FE_ARB_CTRL);
 	pm_pkts = te_read(te, L3TE_PM_PCNT);
 	pm_pol_drop = te_read(te, L3TE_PM_POL_DROP_PCNT);
@@ -3268,10 +3233,12 @@ static void te_dump_slots(struct seq_file *s, struct rtl_te_flow *te)
 	pm_wred_y_drop = te_read(te, L3TE_PM_WRED_Y_DROP_PCNT);
 	pm_wred_g_drop = te_read(te, L3TE_PM_WRED_G_DROP_PCNT);
 	pm_ce = te_read(te, L3TE_PM_CE_PCNT);
-	spin_unlock_irqrestore(&te->lock, flags);
+	g64 = te->group64_ready;
+	pol_rdy = te->policer_ready;
+	mutex_unlock(&te->glb_lock);
 
 	seq_printf(s, "group64_ready=%u group_cfg_depth=%u\n",
-		   te->group64_ready, !!(glb & L3TE_TE_GLB_POL_GRP_64));
+		   g64, !!(glb & L3TE_TE_GLB_POL_GRP_64));
 	seq_printf(s, "flow_slots=%u/%u group_slots=%u/%u\n",
 		   bitmap_weight(flow_bm, L3TE_POL_FLOW_SLOTS),
 		   L3TE_POL_FLOW_SLOTS,
@@ -3310,27 +3277,27 @@ static void te_dump_slots(struct seq_file *s, struct rtl_te_flow *te)
 		   pm_wred_y_drop, pm_wred_g_drop, pm_ce);
 	seq_printf(s,
 		   "policer_en=%u policer_ready=%u pol_cfg_9180=0x%08x fe_pol_cfg_30ac=0x%08x\n",
-		   !!(glb & L3TE_TE_GLB_POLICER_EN), te->policer_ready,
+		   !!(glb & L3TE_TE_GLB_POLICER_EN), pol_rdy,
 		   pol_cfg, fe_pol_cfg);
 }
 
 static void te_dump_policers(struct seq_file *s, struct rtl_te_flow *te)
 {
 	struct rtl_te_policer_profile p;
-	unsigned long flags;
 	unsigned int idx;
 	u32 words[3];
 	bool used;
 	int ret;
 
 	for (idx = 0; idx < L3TE_POL_FLOW_SLOTS; idx++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_flow_lock);
 		used = test_bit(idx, te->flow_slots);
 		ret = used ? te_pol_profile_read(te, L3TE_POL_FLOW_ACC,
 						 L3TE_POL_FLOW_IDX_BITS, idx,
 						 words)
 			   : -ENOENT;
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_flow_lock);
+		cond_resched();
 		if (!used)
 			continue;
 		if (ret) {
@@ -3347,13 +3314,14 @@ static void te_dump_policers(struct seq_file *s, struct rtl_te_flow *te)
 	}
 
 	for (idx = 0; idx < L3TE_POL_GRP_SLOTS; idx++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		used = test_bit(idx, te->group_slots);
 		ret = used ? te_pol_profile_read(te, L3TE_POL_GRP_ACC,
 						 L3TE_POL_GRP_IDX_BITS, idx,
 						 words)
 			   : -ENOENT;
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
+		cond_resched();
 		if (!used)
 			continue;
 		if (ret) {
@@ -3372,7 +3340,6 @@ static void te_dump_policers(struct seq_file *s, struct rtl_te_flow *te)
 
 static void te_dump_wred(struct seq_file *s, struct rtl_te_flow *te)
 {
-	unsigned long flags;
 	unsigned int i, j;
 	u32 words[L3TE_WRED_PROF_WORDS];
 	u32 sel[L3TE_WRED_SEL_WORDS];
@@ -3382,11 +3349,12 @@ static void te_dump_wred(struct seq_file *s, struct rtl_te_flow *te)
 	seq_puts(s, "wred_afgs=");
 	for (i = 0; i < L3TE_WRED_AFGS_ENTRIES; i++) {
 		afgs = 0;
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->wred_lock);
 		ret = te_table_access(te, L3TE_WRED_AFGS_ACC,
 				      L3TE_WRED_AFGS_IDX_BITS, false, i,
 				      &afgs, 1);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->wred_lock);
+		cond_resched();
 		if (ret)
 			seq_puts(s, " err");
 		else
@@ -3398,11 +3366,12 @@ static void te_dump_wred(struct seq_file *s, struct rtl_te_flow *te)
 	seq_puts(s, "\n");
 
 	for (i = 0; i < L3TE_WRED_PROFILES; i++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->wred_lock);
 		ret = te_table_access(te, L3TE_WRED_PROF_ACC,
 				      L3TE_WRED_PROF_IDX_BITS, false, i, words,
 				      L3TE_WRED_PROF_WORDS);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->wred_lock);
+		cond_resched();
 		if (ret) {
 			seq_printf(s, "wred[%02u] read error %d\n", i, ret);
 			continue;
@@ -3414,11 +3383,12 @@ static void te_dump_wred(struct seq_file *s, struct rtl_te_flow *te)
 	}
 
 	for (i = 0; i < L3TE_WRED_QUEUES; i++) {
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->wred_lock);
 		ret = te_table_access(te, L3TE_WRED_SEL_ACC,
 				      L3TE_WRED_SEL_IDX_BITS, false, i, sel,
 				      L3TE_WRED_SEL_WORDS);
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->wred_lock);
+		cond_resched();
 		if (ret) {
 			seq_printf(s, "wred-sel[%02u] read error %d\n", i, ret);
 			continue;
@@ -3834,18 +3804,17 @@ static int rtl_te_hostpol_show(struct seq_file *s, void *unused)
 {
 	struct rtl_te_flow *te = s->private;
 	struct rtl_te_hostpol *snap;
-	unsigned long flags;
 	unsigned int i, used, vmeters;
 
 	snap = kmalloc_array(RTL_TE_HOSTPOL_ENTRIES, sizeof(*snap), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
 
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	used = te_hostpol_used(te);
 	vmeters = te_hostpol_vmeters_used(te);
 	memcpy(snap, te->hostpol, sizeof(te->hostpol));
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 
 	seq_printf(s, "hostpol: %u/%u entries, %u/%u vmeters\n",
 		   used, RTL_TE_HOSTPOL_ENTRIES,
@@ -3949,7 +3918,6 @@ static int te_hostpol_cmd_mib(struct rtl_te_flow *te, char **tok,
 			      unsigned int ntok)
 {
 	struct rtl_te_hostpol_mib raw[RTL_TE_HOSTPOL_DIRS];
-	unsigned long flags;
 	u32 entry;
 	u64 rx = 0, tx = 0;
 	int ret;
@@ -3961,16 +3929,17 @@ static int te_hostpol_cmd_mib(struct rtl_te_flow *te, char **tok,
 		unsigned int i;
 
 		for (i = 0; i < RTL_TE_HOSTPOL_ENTRIES; i++) {
-			spin_lock_irqsave(&te->lock, flags);
+			mutex_lock(&te->pol_flow_lock);
 			if (!te->hostpol[i].used) {
-				spin_unlock_irqrestore(&te->lock, flags);
+				mutex_unlock(&te->pol_flow_lock);
 				continue;
 			}
 			ret = te_hostpol_mib_sample_locked(te, (u8)i, &rx, &tx,
 							   NULL);
-			spin_unlock_irqrestore(&te->lock, flags);
+			mutex_unlock(&te->pol_flow_lock);
 			if (ret && ret != -ENOENT)
 				return ret;
+			cond_resched();
 		}
 		return 0;
 	}
@@ -3984,9 +3953,9 @@ static int te_hostpol_cmd_mib(struct rtl_te_flow *te, char **tok,
 	 * Read-clear counters cannot be sampled separately via raw + get
 	 * without draining the interval between calls.
 	 */
-	spin_lock_irqsave(&te->lock, flags);
+	mutex_lock(&te->pol_flow_lock);
 	ret = te_hostpol_mib_sample_locked(te, (u8)entry, &rx, &tx, raw);
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_flow_lock);
 	if (ret)
 		return ret;
 
@@ -4088,7 +4057,6 @@ static int rtl_te_audit_show(struct seq_file *s, void *unused)
 	struct rtl_te_flow *te = s->private;
 	struct rtl_te_audit_group *snap;
 	bool en, g64, pol_rdy, pm_rdy, pol2_cfg, pol1_dum;
-	unsigned long flags;
 	unsigned int g, rate_limited = 0;
 
 	snap = kmalloc(sizeof(te->audit), GFP_KERNEL);
@@ -4098,15 +4066,15 @@ static int rtl_te_audit_show(struct seq_file *s, void *unused)
 	if (READ_ONCE(te->audit_enabled))
 		rtl_te_audit_mib_sample(te);
 
-	spin_lock_irqsave(&te->lock, flags);
+	g64 = READ_ONCE(te->group64_ready);
+	pol_rdy = READ_ONCE(te->policer_ready);
+	pm_rdy = READ_ONCE(te->pm_ready);
+	mutex_lock(&te->pol_grp_lock);
 	en = te->audit_enabled;
-	g64 = te->group64_ready;
-	pol_rdy = te->policer_ready;
-	pm_rdy = te->pm_ready;
 	pol2_cfg = te->audit_pol2_cfg;
 	pol1_dum = te->audit_pol1_dummy;
 	memcpy(snap, te->audit, sizeof(te->audit));
-	spin_unlock_irqrestore(&te->lock, flags);
+	mutex_unlock(&te->pol_grp_lock);
 
 	for (g = 1; g < RTL_TE_AUDIT_GROUPS; g++) {
 		if (snap[g].ul_kbps || snap[g].dl_kbps)
@@ -4145,7 +4113,6 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 	char *cur, *cmd;
 	unsigned int ntok = 0, val = 0;
 	u32 ul_kbps = 0, dl_kbps = 0;
-	unsigned long flags;
 	int ret = 0;
 
 	if (!count || count >= sizeof(buf))
@@ -4200,10 +4167,10 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
 			return -EINVAL;
 		mutex_lock(&te->audit_ctl_lock);
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		te->audit_pol2_cfg = (val != 0);
 		en = te->audit_enabled;
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		if (en)
 			ret = te_audit_program_pol2(te);
 		mutex_unlock(&te->audit_ctl_lock);
@@ -4213,10 +4180,10 @@ static ssize_t rtl_te_audit_write(struct file *file, const char __user *ubuf,
 		if (kstrtouint(tok[0], 0, &val) || val > 1)
 			return -EINVAL;
 		mutex_lock(&te->audit_ctl_lock);
-		spin_lock_irqsave(&te->lock, flags);
+		mutex_lock(&te->pol_grp_lock);
 		WRITE_ONCE(te->audit_pol1_dummy, val != 0);
 		en = te->audit_enabled;
-		spin_unlock_irqrestore(&te->lock, flags);
+		mutex_unlock(&te->pol_grp_lock);
 		if (en)
 			ret = te_audit_program_pol2(te);
 		mutex_unlock(&te->audit_ctl_lock);
@@ -4287,7 +4254,13 @@ int rtl_te_flow_init(struct rtl9617c_ni *ni)
 	u32 glb;
 
 	memset(te, 0, sizeof(*te));
-	spin_lock_init(&te->lock);
+	te->ind = &ni->ind;
+	mutex_init(&te->glb_lock);
+	mutex_init(&te->pol_flow_lock);
+	mutex_init(&te->pol_grp_lock);
+	mutex_init(&te->pol_port3_lock);
+	mutex_init(&te->wred_lock);
+	mutex_init(&te->pie_lock);
 	spin_lock_init(&te->dos_l3_lock);
 	spin_lock_init(&te->dos_l2_lock);
 	mutex_init(&te->audit_ctl_lock);

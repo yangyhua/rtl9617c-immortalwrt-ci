@@ -612,25 +612,12 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 	flow->bridge_vid = packet->vid;
 	flow->bridge_ingress = packet->ingress;
 	flow->bridge_egress = out->port;
+	flow->bridge_lastused = READ_ONCE(flow->lastused);
 	flow->bridge_tags = in->tags;
 	flow->bridge_ppp_protocol = in->ppp_protocol;
 	memcpy(flow->bridge_tag, in->tag, sizeof(flow->bridge_tag));
 	list_add_tail(&flow->bridge_list, &fe->bridge_flows);
 	return 0;
-}
-
-static bool rtl_fe_bridge_age_hw(struct rtl_fe *fe, struct rtl_fe_flow *flow)
-{
-	unsigned int age;
-
-	if (rtl_fe_age_read(fe, flow->hash_index, &age))
-		return false;
-	if (age > 1) {
-		rtl_fe_age_write(fe, flow->hash_index, 1);
-		flow->lastused = jiffies;
-		return true;
-	}
-	return false;
 }
 
 static bool rtl_fe_bridge_snap_valid(struct rtl_fe *fe,
@@ -754,6 +741,7 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 	if (snaps) {
 		list_for_each_entry(flow, &fe->bridge_flows, bridge_list) {
 			struct rtl_fe_bridge_snap *s;
+			unsigned long lu;
 
 			if (snap_cnt >= snap_cap)
 				break;
@@ -772,8 +760,11 @@ static void rtl_fe_bridge_work(struct work_struct *work)
 			s->vid = flow->bridge_vid;
 			s->mcast = flow->mcast;
 			s->mcast_hw_index = flow->mcast_hw_index;
-			s->refreshed = rtl_fe_bridge_age_hw(fe, flow);
-			s->lastused = flow->lastused;
+			lu = READ_ONCE(flow->lastused);
+			s->refreshed = time_after(lu, flow->bridge_lastused);
+			if (s->refreshed)
+				flow->bridge_lastused = lu;
+			s->lastused = lu;
 		}
 	}
 	mutex_unlock(&fe->lock);

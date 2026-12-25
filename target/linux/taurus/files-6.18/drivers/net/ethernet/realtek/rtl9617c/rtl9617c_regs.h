@@ -12,7 +12,6 @@
 #define RTL_NI_INDIRECT_BUSY_LOW	BIT(0)
 #define RTL_NI_INDIRECT_ACCESS		BIT(31)
 #define RTL_NI_INDIRECT_WRITE		BIT(30)
-#define RTL_NI_INDIRECT_TIMEOUT_US	100000
 
 /* L2FE PP / PLC / ARB / CLE / PONCLE */
 #define RTL_L2FE_PP_DPB_CTRL		0x1104
@@ -559,37 +558,6 @@ static inline void rtl_ne_rmw(struct regmap *regs, unsigned int reg, u32 clear,
 			      u32 set)
 {
 	regmap_update_bits(regs, reg, clear | set, set);
-}
-
-static inline int rtl_ne_indirect(struct regmap *regs, unsigned int reg, u32 cmd,
-				  u32 busy)
-{
-	unsigned int status, i;
-
-	regmap_write(regs, reg, cmd);
-	for (i = 0; i < 64; i++) {
-		regmap_read(regs, reg, &status);
-		if (!(status & busy))
-			return 0;
-		cpu_relax();
-	}
-	return regmap_read_poll_timeout(regs, reg, status, !(status & busy), 10,
-					RTL_NI_INDIRECT_TIMEOUT_US);
-}
-
-static inline int rtl_ne_table_write(struct regmap *regs, unsigned int reg,
-				     u32 index)
-{
-	return rtl_ne_indirect(regs, reg, RTL_NI_INDIRECT_ACCESS |
-			       RTL_NI_INDIRECT_WRITE | index,
-			       RTL_NI_INDIRECT_BUSY);
-}
-
-static inline int rtl_ne_table_read(struct regmap *regs, unsigned int reg,
-				    u32 index)
-{
-	return rtl_ne_indirect(regs, reg, RTL_NI_INDIRECT_ACCESS | index,
-			       RTL_NI_INDIRECT_BUSY);
 }
 
 #endif
