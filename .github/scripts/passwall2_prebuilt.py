@@ -24,6 +24,11 @@ API_LATEST = 'https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall2/re
 OUT_DIR = 'package/passwall2-prebuilt'
 ARCH = os.environ.get('PW2_ARCH', 'aarch64_cortex-a53')
 SKIP_DEPS = {'libc', 'libpthread'}
+# PassWall2 官方 ipk control 的依赖名基于其自身构建环境，个别与标准 feeds 命名不同。
+# libopenssl3（OpenSSL 3.x，提供 libcrypto.so.3）在标准 packages feed 中名为 libopenssl；
+# Kconfig 对不存在的 select 符号会静默忽略，错误名称会让运行时库检查在编译期才报
+# "missing dependencies for libcrypto.so.3"。映射后由 release.yml 的 .config 断言兜底。
+DEP_NAME_MAP = {'libopenssl3': 'libopenssl'}
 
 
 def fetch(url):
@@ -61,6 +66,7 @@ def write_makefile(dest, ctrl, tag):
     deps = []
     for item in (ctrl.get('Depends') or '').split(','):
         dep = re.sub(r'\s*\(.*\)\s*$', '', item).strip()
+        dep = DEP_NAME_MAP.get(dep, dep)
         if dep and dep not in SKIP_DEPS:
             deps.append('+' + dep)
 

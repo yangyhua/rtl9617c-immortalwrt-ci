@@ -113,9 +113,10 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: package/passwall2-prebuilt
-          # -v2：旧缓存中的 Makefile 含 enddefine 拼写错误（应为 endef），make 无法解析，
-          # 必须用固定生成器版本重新展开；后续生成器再有格式变更时递增版本号。
-          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}-v2
+          # -v3：旧缓存中的 Makefile 含 enddefine 拼写错误（应为 endef），make 无法解析，
+          # 必须用固定生成器版本重新展开（v2=endef 拼写修复，v3=libopenssl3→libopenssl 依赖映射）；
+          # Restore 与 Save 的 key 必须带同一版本号，否则保存的快照永远无法命中。
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}-v3
 
       - name: Expand PassWall2 prebuilt packages
         if: steps.pw2cache.outputs.cache-hit != 'true'
@@ -150,7 +151,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: package/passwall2-prebuilt
-          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}
+          key: pw2-prebuilt-${{ env.PW2_ARCH }}-${{ steps.pw2tag.outputs.pw2_tag }}-v3
 
       # 必须先于 Compute cache fingerprints：host 缓存 key 纳入 feeds/packages/lang/rust
       # 整树指纹，且本步骤会克隆 feeds 并应用 llvm.download-ci-llvm=false 修补，指纹需覆盖
@@ -732,6 +733,22 @@ jobs:
               echo "::error::$pkg 未进入最终 .config，停止构建以避免发布缺失 PassWall2 的固件"; exit 1;
             }
           done
+          # 依赖完整性断言：Kconfig 对不存在的 select 符号静默忽略（如 PassWall2 的
+          # libopenssl3 命名），直到编译期运行时库检查才报错。此处要求预编译包
+          # Makefile 声明的每个依赖都进入最终 .config，否则立即失败。
+          dep_fail=''
+          for mk in package/passwall2-prebuilt/*/Makefile; do
+            for dep in $(sed -n 's/^  DEPENDS:=//p' "$mk" | tr ' ' '\n' | sed 's/^+//'); do
+              case "$dep" in
+                ''|*:*) continue ;;   # 跳过条件依赖写法
+              esac
+              grep -Fqx "CONFIG_PACKAGE_${dep}=y" .config || {
+                echo "::error::依赖 ${dep} 未进入最终 .config（${mk}），已声明但不存在或不满足"
+                dep_fail=1
+              }
+            done
+          done
+          test -z "$dep_fail" || exit 1
 
       # ===== v4 包级缓存：libcronet + sing-box 整包产物（key 为内容指纹）=====
       # 覆盖两包完整 build_dir 目录（含构建戳、.pkgdir、libcronet.so、sing-box 二进制）。
