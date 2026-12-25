@@ -688,6 +688,16 @@ jobs:
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
           EOF
+          # PassWall2 预编译包在本步骤之前才写入 package/passwall2-prebuilt/，
+          # 而 ./scripts/feeds install -a 已经生成 tmp/info/.scan-packageinfo.stamp
+          # 与 tmp/.config-package.in；随后 Normalize source timestamps 又把新生成的
+          # Makefile mtime 归一到 2000-2002，导致 prepare-tmpinfo 的 scan_unchanged
+          # 认为包树未变化、跳过重扫，defconfig 完全看不到预编译包（静默丢包）。
+          # 无论 PassWall2 展开还是缓存命中，都在 defconfig 前强制重扫 package/ 树。
+          rm -f tmp/info/.scan-packageinfo.stamp tmp/info/.files-packageinfo.stamp \
+            tmp/info/.files-packageinfo.* tmp/info/.files-packageinfo-* \
+            tmp/info/.overrides-packageinfo-* \
+            tmp/.packageinfo tmp/.config-package.in
           make defconfig
           grep -E "CONFIG_TARGET_|CONFIG_PACKAGE_(luci|mosdns|smartdns|v2ray)" .config | head -30
           # 防静默丢失：预编译包架构错误、依赖不满足或包定义未扫描到时，
