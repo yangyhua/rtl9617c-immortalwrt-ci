@@ -1,0 +1,527 @@
+From: Antigravity <dev@rtl9617c.local>
+Subject: [PATCH] wifi: rtw89: defer AP WFO authorization and guard TX until pairwise PTK is installed
+
+In Over-the-Air 802.11r FT (and FILS), hostapd authorizes the station via
+NL80211_CMD_SET_STATION (IEEE80211_STA_ASSOC -> IEEE80211_STA_AUTHORIZED)
+before installing the pairwise PTK via NL80211_CMD_NEW_KEY. On an encrypted
+AP VIF (where a non-pairwise RSN/WPA data GTK is already installed), this
+leaves a brief window where WFO NI/FE offload or mac80211 fast_tx could
+admit unencrypted unicast downlink data before the pairwise key lands, or
+dequeue a stale unprotected fast_tx skb after key installation without
+IEEE80211_FCTL_PROTECTED set.
+
+Track per-link AP RSN/WPA data GTK presence and per-STA pairwise key state
+in rtw89 without modifying upstream mac80211 or hostapd:
+- When an AP VIF with an active RSN/WPA data GTK authorizes a STA that has
+  no pairwise key yet (including across L2 SER reconfig_stations before
+  reconfig_keys), mark rtwsta->auth_pending_key, defer WFO
+  ops->sta_assoc(true), and refuse flowtable forward-path offload until the
+  pairwise key is installed.
+- Release deferred WFO authorization after hardware pairwise key install or,
+  on software-crypto fallback (-EOPNOTSUPP / -EBUSY), after marking
+  peer_key_required in WFO via ops->key(..., pairwise_ccmp=false, true) and
+  keeping flowtable offload disabled for that STA.
+- Drop unprotected non-EAPOL AP unicast data frames on any AP link with an
+  active RSN/WPA data GTK (closing both the pre-key FT window and the SMP
+  window before mac80211 publishes sta->ptk), as well as any stale pre-key
+  fast_tx unicast data frame carrying a pairwise hw_key without
+  IEEE80211_FCTL_PROTECTED.
+
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6762,6 +6762,7 @@ struct rtw89_vif {
+ 	struct rtw89_roc roc;
+ 	bool offchan;
+ 	bool burst_active;
++	u8 ap_gtk_mask[IEEE80211_MLD_MAX_NUM_LINKS];
+ 
+ 	enum rtw89_mlo_mode mlo_mode;
+ 	struct rtw89_vif_ml_trans ml_trans;
+@@ -6798,6 +6799,9 @@ struct rtw89_sta {
+ 	DECLARE_BITMAP(flags, NUM_OF_RTW89_STA_FLAGS);
+ 
+ 	bool disassoc;
++	bool auth_pending_key;
++	bool ptk_sw_fallback;
++	u8 ptk_hw_key_mask;
+ 
+ 	struct sk_buff_head roc_queue;
+ 
+--- a/drivers/net/wireless/realtek/rtw89/wfo.h
++++ b/drivers/net/wireless/realtek/rtw89/wfo.h
+@@ -53,6 +53,9 @@ bool rtw89_wfo_can_aggregate_in_amsdu(st
+ void rtw89_wfo_key(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 		   struct ieee80211_sta *sta, struct ieee80211_key_conf *key,
+ 		   bool added);
++void rtw89_wfo_sta_sw_key(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
++			  struct ieee80211_sta *sta,
++			  struct ieee80211_key_conf *key);
+ int rtw89_wfo_flush_key(struct rtw89_dev *rtwdev, unsigned int index);
+ void rtw89_wfo_flush(struct rtw89_dev *rtwdev, bool drop);
+ void rtw89_wfo_sta_add(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -131,6 +134,10 @@ static inline void rtw89_wfo_key(struct
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta,
+ 				 struct ieee80211_key_conf *key, bool added) {}
++static inline void rtw89_wfo_sta_sw_key(struct rtw89_dev *rtwdev,
++					struct ieee80211_vif *vif,
++					struct ieee80211_sta *sta,
++					struct ieee80211_key_conf *key) {}
+ static inline int rtw89_wfo_flush_key(struct rtw89_dev *rtwdev,
+ 				      unsigned int index) { return 0; }
+ static inline void rtw89_wfo_flush(struct rtw89_dev *rtwdev, bool drop) {}
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -64,6 +64,8 @@ struct rtw89_wfo {
+ 	u8 peer_addr[RTL9617C_WFO_MAX_MACIDS][ETH_ALEN];
+ 	u8 peer_bssid[RTL9617C_WFO_MAX_MACIDS][ETH_ALEN];
+ 	bool peer_authorized[RTL9617C_WFO_MAX_MACIDS];
++	bool peer_auth_pending_key[RTL9617C_WFO_MAX_MACIDS];
++	bool peer_sw_key[RTL9617C_WFO_MAX_MACIDS];
+ 	bool peer_asleep[RTL9617C_WFO_MAX_MACIDS];
+ 	u16 peer_tx_ba[RTL9617C_WFO_MAX_MACIDS][RTL9617C_WFO_MAX_TIDS];
+ 	u16 peer_rx_ba[RTL9617C_WFO_MAX_MACIDS][16];
+@@ -1816,9 +1818,12 @@ static void rtw89_wfo_replay_sta_full_it
+ 
+ 		ops->key(wfo->wfo_ctx, macid, key->keyidx, key->hw_key_idx,
+ 			 tx_pn, pairwise_ccmp, true);
++	} else if (wfo->peer_sw_key[macid] && ops->key) {
++		ops->key(wfo->wfo_ctx, macid, 0, 0, 0, false, true);
+ 	}
+ 
+-	if (wfo->peer_authorized[macid] && ops->sta_assoc)
++	if (wfo->peer_authorized[macid] &&
++	    !wfo->peer_auth_pending_key[macid] && ops->sta_assoc)
+ 		ops->sta_assoc(wfo->wfo_ctx, &caps, true);
+ 
+ 	if (ops->ba_session) {
+@@ -3234,6 +3239,27 @@ out:
+ 	return allow;
+ }
+ 
++static void rtw89_wfo_flush_deferred_assoc_locked(struct rtw89_wfo *wfo,
++						  struct ieee80211_vif *vif,
++						  struct ieee80211_sta *sta,
++						  unsigned int macid)
++{
++	const struct rtl9617c_wfo_backend_ops *ops;
++	struct rtl9617c_wfo_sta_caps caps;
++
++	if (!wfo->peer_authorized[macid] || !wfo->peer_auth_pending_key[macid])
++		return;
++
++	wfo->peer_auth_pending_key[macid] = false;
++	rtw89_wfo_fill_sta_caps(wfo->rtwdev, vif, sta, NULL, &caps);
++	ether_addr_copy(wfo->peer_addr[macid], caps.addr);
++	ether_addr_copy(wfo->peer_bssid[macid], caps.bssid);
++	ops = rcu_dereference_protected(wfo->ops,
++					lockdep_is_held(&wfo->ctrl_mutex));
++	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->sta_assoc)
++		ops->sta_assoc(wfo->wfo_ctx, &caps, true);
++}
++
+ void rtw89_wfo_key(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 		   struct ieee80211_sta *sta, struct ieee80211_key_conf *key,
+ 		   bool added)
+@@ -3255,6 +3281,7 @@ void rtw89_wfo_key(struct rtw89_dev *rtw
+ 
+ 	mutex_lock(&wfo->ctrl_mutex);
+ 	if (added) {
++		wfo->peer_sw_key[macid] = false;
+ 		rcu_assign_pointer(wfo->keys[macid], key);
+ 	} else if (rcu_access_pointer(wfo->keys[macid]) == key) {
+ 		rcu_assign_pointer(wfo->keys[macid], NULL);
+@@ -3266,12 +3293,49 @@ void rtw89_wfo_key(struct rtw89_dev *rtw
+ 	    ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->key)
+ 		ops->key(wfo->wfo_ctx, macid, key->keyidx, key->hw_key_idx,
+ 			 atomic64_read(&key->tx_pn), pairwise_ccmp, added);
++	if (added && !(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
++		rtw89_wfo_flush_deferred_assoc_locked(wfo, vif, sta, macid);
+ 	mutex_unlock(&wfo->ctrl_mutex);
+ 
+ 	if (!added && cleared)
+ 		synchronize_rcu_expedited();
+ }
+ 
++void rtw89_wfo_sta_sw_key(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
++			  struct ieee80211_sta *sta,
++			  struct ieee80211_key_conf *key)
++{
++	struct rtw89_wfo *wfo = rtwdev->wfo;
++	const struct rtl9617c_wfo_backend_ops *ops;
++	unsigned int macid;
++	bool cleared = false;
++
++	if (!wfo || !sta || !key)
++		return;
++	if (!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		return;
++	macid = rtw89_sta_get_main_macid(sta_to_rtwsta(sta));
++	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS)
++		return;
++
++	mutex_lock(&wfo->ctrl_mutex);
++	wfo->peer_sw_key[macid] = true;
++	if (rcu_access_pointer(wfo->keys[macid])) {
++		rcu_assign_pointer(wfo->keys[macid], NULL);
++		cleared = true;
++	}
++	ops = rcu_dereference_protected(wfo->ops,
++					lockdep_is_held(&wfo->ctrl_mutex));
++	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->key)
++		ops->key(wfo->wfo_ctx, macid, key->keyidx, 0, 0, false, true);
++	if (!(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
++		rtw89_wfo_flush_deferred_assoc_locked(wfo, vif, sta, macid);
++	mutex_unlock(&wfo->ctrl_mutex);
++
++	if (cleared)
++		synchronize_rcu();
++}
++
+ int rtw89_wfo_flush_key(struct rtw89_dev *rtwdev, unsigned int index)
+ {
+ 	struct rtw89_wfo *wfo = rtwdev->wfo;
+@@ -3308,6 +3372,8 @@ static void rtw89_wfo_clear_peer_state_l
+ 					      unsigned int macid)
+ {
+ 	wfo->peer_authorized[macid] = false;
++	wfo->peer_auth_pending_key[macid] = false;
++	wfo->peer_sw_key[macid] = false;
+ 	WRITE_ONCE(wfo->peer_asleep[macid], false);
+ 	memset(wfo->peer_tx_ba[macid], 0, sizeof(wfo->peer_tx_ba[macid]));
+ 	memset(wfo->peer_rx_ba[macid], 0, sizeof(wfo->peer_rx_ba[macid]));
+@@ -3453,6 +3519,7 @@ void rtw89_wfo_sta_assoc(struct rtw89_de
+ 	struct rtw89_wfo *wfo = rtwdev->wfo;
+ 	const struct rtl9617c_wfo_backend_ops *ops;
+ 	struct rtl9617c_wfo_sta_caps caps;
++	bool defer;
+ 	unsigned int macid;
+ 	int tid;
+ 
+@@ -3462,15 +3529,20 @@ void rtw89_wfo_sta_assoc(struct rtw89_de
+ 	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS)
+ 		return;
+ 
++	defer = associated && READ_ONCE(sta_to_rtwsta(sta)->auth_pending_key);
+ 	rtw89_wfo_fill_sta_caps(rtwdev, vif, sta, NULL, &caps);
+ 
+ 	mutex_lock(&wfo->ctrl_mutex);
+ 	wfo->peer_authorized[macid] = associated;
++	wfo->peer_auth_pending_key[macid] = defer;
++	if (!associated)
++		wfo->peer_sw_key[macid] = false;
+ 	ether_addr_copy(wfo->peer_addr[macid], caps.addr);
+ 	ether_addr_copy(wfo->peer_bssid[macid], caps.bssid);
+ 	ops = rcu_dereference_protected(wfo->ops,
+ 					lockdep_is_held(&wfo->ctrl_mutex));
+-	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->sta_assoc)
++	if (!defer && ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) &&
++	    ops->sta_assoc)
+ 		ops->sta_assoc(wfo->wfo_ctx, &caps, associated);
+ 	mutex_unlock(&wfo->ctrl_mutex);
+ 
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -50,7 +50,8 @@ static void rtw89_ops_tx(struct ieee8021
+ 		ieee80211_free_txskb(hw, skb);
+ 		return;
+ 	}
+-	rtw89_core_tx_kick_off(rtwdev, qsel);
++	if (qsel >= 0)
++		rtw89_core_tx_kick_off(rtwdev, qsel);
+ }
+ 
+ static void rtw89_ops_wake_tx_queue(struct ieee80211_hw *hw,
+@@ -232,6 +233,8 @@ static int rtw89_ops_add_interface(struc
+ 	ether_addr_copy(rtwvif->mac_addr, vif->addr);
+ 
+ 	rtwvif->offchan = false;
++	if (!test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags))
++		memset(rtwvif->ap_gtk_mask, 0, sizeof(rtwvif->ap_gtk_mask));
+ 	rtwvif->roc.state = RTW89_ROC_IDLE;
+ 	wiphy_delayed_work_init(&rtwvif->roc.roc_work, rtw89_roc_work);
+ 
+@@ -309,6 +312,7 @@ bottom:
+ 	rtw89_core_recalc_txpwr(rtwdev);
+ 	rtw89_recalc_lps(rtwdev);
+ 	rtw89_enter_ips_by_hwflags(rtwdev);
++	memset(rtwvif->ap_gtk_mask, 0, sizeof(rtwvif->ap_gtk_mask));
+ 	rtw89_wfo_vif_down(rtwdev, vif);
+ }
+ 
+@@ -628,6 +632,9 @@ static int __rtw89_ops_sta_add(struct rt
+ 
+ 	skb_queue_head_init(&rtwsta->roc_queue);
+ 	bitmap_zero(rtwsta->pairwise_sec_cam_map, RTW89_MAX_SEC_CAM_NUM);
++	rtwsta->ptk_hw_key_mask = 0;
++	WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
++	WRITE_ONCE(rtwsta->auth_pending_key, false);
+ 
+ 	rtwsta_link = rtw89_sta_set_link(rtwsta, sta->deflink.link_id);
+ 	if (!rtwsta_link) {
+@@ -1233,6 +1240,8 @@ void rtw89_ops_stop_ap(struct ieee80211_
+ 	wiphy_delayed_work_cancel(hw->wiphy, &rtwvif_link->csa_beacon_work);
+ 
+ 	rtw89_ap_muru_ap_stop(rtwdev, rtwvif_link);
++	if (link_conf->link_id < ARRAY_SIZE(rtwvif->ap_gtk_mask))
++		WRITE_ONCE(rtwvif->ap_gtk_mask[link_conf->link_id], 0);
+ 	rtw89_wfo_vif_down(rtwdev, vif);
+ 	rtw89_ap_twt_vif_stop(rtwdev, rtwvif_link);
+ 
+@@ -1294,6 +1303,22 @@ static int rtw89_ops_conf_tx(struct ieee
+ 	return 0;
+ }
+ 
++static bool rtw89_vif_has_ap_gtk(struct rtw89_vif *rtwvif,
++				 struct rtw89_sta *rtwsta)
++{
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++	bool checked = false;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
++		checked = true;
++		if (READ_ONCE(rtwvif->ap_gtk_mask[link_id]))
++			return true;
++	}
++
++	return !checked && READ_ONCE(rtwvif->ap_gtk_mask[0]);
++}
++
+ static int __rtw89_ops_sta_state(struct ieee80211_hw *hw,
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta,
+@@ -1320,18 +1345,34 @@ static int __rtw89_ops_sta_state(struct
+ 
+ 	if (old_state == IEEE80211_STA_ASSOC &&
+ 	    new_state == IEEE80211_STA_AUTHORIZED) {
++		struct rtw89_vif *rtwvif = vif_to_rtwvif(vif);
++		struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++		bool has_ptk = rtwsta->ptk_hw_key_mask ||
++			       READ_ONCE(rtwsta->ptk_sw_fallback);
++		bool defer = vif->type == NL80211_IFTYPE_AP &&
++			     rtw89_vif_has_ap_gtk(rtwvif, rtwsta) && !has_ptk;
++
++		WRITE_ONCE(rtwsta->auth_pending_key, defer);
+ 		rtw89_wfo_sta_assoc(rtwdev, vif, sta, true);
+ 		return 0;
+ 	}
+ 
+ 	if (old_state == IEEE80211_STA_AUTHORIZED &&
+ 	    new_state == IEEE80211_STA_ASSOC) {
++		struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++
++		WRITE_ONCE(rtwsta->auth_pending_key, false);
++		WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
+ 		rtw89_wfo_sta_assoc(rtwdev, vif, sta, false);
+ 		return 0;
+ 	}
+ 
+ 	if (old_state == IEEE80211_STA_ASSOC &&
+ 	    new_state == IEEE80211_STA_AUTH) {
++		struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++
++		WRITE_ONCE(rtwsta->auth_pending_key, false);
++		WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
+ 		rtw89_wfo_sta_assoc(rtwdev, vif, sta, false);
+ 		return __rtw89_ops_sta_disassoc(rtwdev, vif, sta);
+ 	}
+@@ -1342,6 +1383,11 @@ static int __rtw89_ops_sta_state(struct
+ 
+ 	if (old_state == IEEE80211_STA_NONE &&
+ 	    new_state == IEEE80211_STA_NOTEXIST) {
++		struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++
++		WRITE_ONCE(rtwsta->auth_pending_key, false);
++		WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
++		rtwsta->ptk_hw_key_mask = 0;
+ 		rtw89_wfo_sta_remove(rtwdev, vif, sta);
+ 		ret = __rtw89_ops_sta_remove(rtwdev, vif, sta);
+ 		if (!ret)
+@@ -1392,6 +1438,9 @@ static int rtw89_ops_net_fill_forward_pa
+ 
+ 	if (!rtw89_wfo_active(rtwdev))
+ 		return -EOPNOTSUPP;
++	if (sta && (READ_ONCE(sta_to_rtwsta(sta)->auth_pending_key) ||
++		    READ_ONCE(sta_to_rtwsta(sta)->ptk_sw_fallback)))
++		return -EOPNOTSUPP;
+ 	if (vif->type != NL80211_IFTYPE_AP &&
+ 	    vif->type != NL80211_IFTYPE_STATION)
+ 		return -EOPNOTSUPP;
+@@ -1422,6 +1471,27 @@ static int rtw89_ops_sta_state(struct ie
+ 	return __rtw89_ops_sta_state(hw, vif, sta, old_state, new_state);
+ }
+ 
++static bool rtw89_is_ap_rsn_cipher(u32 cipher)
++{
++	switch (cipher) {
++	case WLAN_CIPHER_SUITE_TKIP:
++	case WLAN_CIPHER_SUITE_CCMP:
++	case WLAN_CIPHER_SUITE_CCMP_256:
++	case WLAN_CIPHER_SUITE_GCMP:
++	case WLAN_CIPHER_SUITE_GCMP_256:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static unsigned int rtw89_key_link_id(const struct ieee80211_key_conf *key)
++{
++	if (key->link_id >= 0 && key->link_id < IEEE80211_MLD_MAX_NUM_LINKS)
++		return key->link_id;
++	return 0;
++}
++
+ static int rtw89_ops_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			     struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta,
+@@ -1438,16 +1508,58 @@ static int rtw89_ops_set_key(struct ieee
+ 	case SET_KEY:
+ 		rtw89_btc_ntfy_specific_packet(rtwdev, PACKET_EAPOL_END);
+ 		ret = rtw89_cam_sec_key_add(rtwdev, vif, sta, key);
+-		if (ret && ret != -EOPNOTSUPP) {
++		if (ret && ret != -EOPNOTSUPP)
+ 			rtw89_err(rtwdev, "failed to add key to sec cam\n");
+-			return ret;
++		if (vif->type == NL80211_IFTYPE_AP && !sta &&
++		    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++		    key->keyidx < 4 && rtw89_is_ap_rsn_cipher(key->cipher)) {
++			unsigned int link_id = rtw89_key_link_id(key);
++			struct rtw89_vif *rtwvif = vif_to_rtwvif(vif);
++
++			WRITE_ONCE(rtwvif->ap_gtk_mask[link_id],
++				   rtwvif->ap_gtk_mask[link_id] |
++				   BIT(key->keyidx));
+ 		}
+-		if (!ret)
++		if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++			struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++			bool tx_key = !(key->flags &
++					IEEE80211_KEY_FLAG_NO_AUTO_TX);
++
++			if (!ret) {
++				if (key->keyidx < 4)
++					rtwsta->ptk_hw_key_mask |= BIT(key->keyidx);
++				WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
++				rtw89_wfo_key(rtwdev, vif, sta, key, true);
++				if (tx_key)
++					WRITE_ONCE(rtwsta->auth_pending_key, false);
++			} else if (rtw89_is_ap_rsn_cipher(key->cipher)) {
++				WRITE_ONCE(rtwsta->ptk_sw_fallback, true);
++				rtw89_wfo_sta_sw_key(rtwdev, vif, sta, key);
++				if (tx_key)
++					WRITE_ONCE(rtwsta->auth_pending_key, false);
++			}
++		} else if (!ret) {
+ 			rtw89_wfo_key(rtwdev, vif, sta, key, true);
++		}
++		if (ret && ret != -EOPNOTSUPP)
++			return ret;
+ 		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+ 			rtw89_core_tid_rx_stats_reset(rtwdev);
+ 		break;
+ 	case DISABLE_KEY:
++		if (vif->type == NL80211_IFTYPE_AP && !sta &&
++		    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++		    key->keyidx < 4 && rtw89_is_ap_rsn_cipher(key->cipher)) {
++			unsigned int link_id = rtw89_key_link_id(key);
++			struct rtw89_vif *rtwvif = vif_to_rtwvif(vif);
++
++			WRITE_ONCE(rtwvif->ap_gtk_mask[link_id],
++				   rtwvif->ap_gtk_mask[link_id] &
++				   ~BIT(key->keyidx));
++		}
++		if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++		    key->keyidx < 4)
++			sta_to_rtwsta(sta)->ptk_hw_key_mask &= ~BIT(key->keyidx);
+ 		rtw89_wfo_key(rtwdev, vif, sta, key, false);
+ 		rtw89_wfo_flush_key(rtwdev, key->hw_key_idx);
+ 		flush_work(&rtwdev->txq_work);
+--- a/drivers/net/wireless/realtek/rtw89/ser.c
++++ b/drivers/net/wireless/realtek/rtw89/ser.c
+@@ -336,6 +336,10 @@ static void ser_sta_deinit_cam_iter(void
+ 	if (rtwvif != target_rtwvif)
+ 		return;
+ 
++	WRITE_ONCE(rtwsta->auth_pending_key, false);
++	WRITE_ONCE(rtwsta->ptk_sw_fallback, false);
++	rtwsta->ptk_hw_key_mask = 0;
++
+ 	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
+ 		rtwvif_link = rtwsta_link->rtwvif_link;
+ 
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -1536,6 +1536,45 @@ int rtw89_h2c_tx(struct rtw89_dev *rtwde
+ 	return 0;
+ }
+ 
++static bool
++rtw89_core_tx_drop_unencrypted_ap_data(struct rtw89_vif_link *rtwvif_link,
++				       struct ieee80211_sta *sta,
++				       struct sk_buff *skb)
++{
++	struct rtw89_vif *rtwvif = rtwvif_link->rtwvif;
++	struct ieee80211_vif *vif = rtwvif_link_to_vif(rtwvif_link);
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	const struct ieee80211_hdr *hdr;
++	__le16 fc;
++
++	if (!vif || vif->type != NL80211_IFTYPE_AP || !sta)
++		return false;
++	if (unlikely(info->flags & (IEEE80211_TX_CTL_INJECTED |
++				    IEEE80211_TX_CTL_HW_80211_ENCAP)))
++		return false;
++	if ((info->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO) ||
++	    skb->protocol == htons(ETH_P_PAE))
++		return false;
++	if (unlikely(skb_headlen(skb) < sizeof(hdr->frame_control)))
++		return false;
++
++	hdr = (const struct ieee80211_hdr *)skb->data;
++	fc = hdr->frame_control;
++	if (!ieee80211_is_data_present(fc) || ieee80211_has_protected(fc))
++		return false;
++
++	if (rtwvif_link->link_id < ARRAY_SIZE(rtwvif->ap_gtk_mask) &&
++	    READ_ONCE(rtwvif->ap_gtk_mask[rtwvif_link->link_id]))
++		return true;
++	if (READ_ONCE(sta_to_rtwsta(sta)->auth_pending_key))
++		return true;
++	if (info->control.hw_key &&
++	    (info->control.hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++		return true;
++
++	return false;
++}
++
+ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
+ 				    struct rtw89_vif_link *rtwvif_link,
+ 				    struct rtw89_sta_link *rtwsta_link,
+@@ -1552,6 +1591,16 @@ static int rtw89_core_tx_write_link(stru
+ 	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
+ 		return -ENETDOWN;
+ 
++	if (!wait &&
++	    unlikely(rtw89_core_tx_drop_unencrypted_ap_data(rtwvif_link, sta, skb))) {
++		if (sta && (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_STATUS_EOSP))
++			ieee80211_sta_eosp(sta);
++		ieee80211_free_txskb(rtwdev->hw, skb);
++		if (qsel)
++			*qsel = -1;
++		return 0;
++	}
++
+ 	tx_req.skb = skb;
+ 	tx_req.vif = vif;
+ 	tx_req.sta = sta;
+@@ -5546,7 +5595,7 @@ bottom:
+ 		if (ret) {
+ 			rtw89_warn(rtwdev, "pending tx failed with %d\n", ret);
+ 			dev_kfree_skb_any(skb);
+-		} else {
++		} else if (qsel >= 0) {
+ 			rtw89_core_tx_kick_off(rtwdev, qsel);
+ 		}
+ 	}

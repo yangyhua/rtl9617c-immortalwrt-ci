@@ -73,6 +73,15 @@ function setup_phy(phy, config, data) {
 	if (config.country_code) {
 		log(`Setting country code to ${config.country_code}`);
 		system(`iw reg set ${config.country_code}`);
+		for (let i = 0; i < 10; i++) {
+			let p = fs.popen('iw reg get', 'r');
+			let out = p ? p.read('all') : '';
+			if (p)
+				p.close();
+			if (index(out, `country ${config.country_code}:`) >= 0)
+				break;
+			sleep(100);
+		}
 	}
 
 	set_default(config, 'rxantenna', 0xffffffff);

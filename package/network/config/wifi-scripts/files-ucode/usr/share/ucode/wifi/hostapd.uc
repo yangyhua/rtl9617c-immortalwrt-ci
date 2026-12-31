@@ -92,11 +92,11 @@ function device_cell_density_append(config) {
 		if (config.cell_density == 1) {
 			config.supported_rates ??= [ 5500, 11000 ];
 			config.basic_rates ??= [ 5500, 11000 ];
-		} else if (config.cell_density > 2) {
+		} else if (config.cell_density >= 2) {
 			config.supported_rates ??= [ 11000 ];
 			config.basic_rates ??= [ 11000 ];
 		}
-		;;
+		break;
 	case 'g':
 		if (config.cell_density in [ 0, 1 ]) {
 			if (!config.legacy_rates) {
@@ -118,7 +118,7 @@ function device_cell_density_append(config) {
 			 config.supported_rates ??= [ 24000, 36000, 48000, 54000 ];
 			 config.basic_rates ??= [ 24000 ];
 		}
-		;;
+		break;
 	case 'a':
 		switch (config.cell_density) {
 		case 1:
@@ -152,7 +152,7 @@ function device_htmode_append(config) {
 		if (config.htmode in [ 'HT40', 'HT40+', 'HT40-', 'VHT40', 'VHT80', 'VHT160', 'HE40', 'HE80', 'HE160', 'EHT40', 'EHT80', 'EHT160' ]) {
 			config.ieee80211n = 1;
 			if (!config.channel)
-				config.ht_capab = '[HT40+]';
+				config.ht_capab = config.hw_mode == 'g' ? '[HT40+][HT40-]' : '[HT40+]';
 			else
 				switch (config.hw_mode) {
 				case 'a':
@@ -424,6 +424,8 @@ function device_htmode_append(config) {
 				'he_spr_srg_obss_pd_min_offset', 'he_spr_srg_obss_pd_max_offset',
 				'he_spr_srg_bss_colors', 'he_spr_srg_partial_bssid'
 			]);
+		} else {
+			append('he_bss_color_disabled', 1);
 		}
 
 		if (!(he_phy_cap[3] & 0x80))

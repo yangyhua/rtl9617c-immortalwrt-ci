@@ -189,6 +189,9 @@ function iface_setup(config) {
 	if (type(config.vendor_elements) == 'array')
 		config.vendor_elements = join('', config.vendor_elements);
 
+	if (config.max_listen_interval != null)
+		config.max_listen_int ??= config.max_listen_interval;
+
 	append_vars(config, [
 		'ctrl_interface', 'ap_isolate', 'max_num_sta', 'ap_max_inactivity', 'airtime_bss_weight',
 		'airtime_bss_limit', 'airtime_sta_weight', 'bss_load_update_period', 'chan_util_avg_period',
@@ -361,6 +364,9 @@ function iface_auth_type(config, band, eht) {
 
 		break;
 	}
+
+	if (config.wpa)
+		set_default(config, 'wpa_group_rekey', 3600);
 
 	append_vars(config, [
 		'sae_require_mfp', 'sae_password_file', 'sae_pwe', 'sae_groups', 'sae_track_password', 'time_advertisement', 'time_zone',

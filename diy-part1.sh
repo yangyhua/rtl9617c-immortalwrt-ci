@@ -353,16 +353,19 @@ fi
 if [ "$ADD_MOSDNS" = "true" ]; then
   MD_TMP="$(mktemp -d)/mosdns"
   if clone https://github.com/sbwml/luci-app-mosdns "$MD_TMP" v5 \
-     && [ -f "$MD_TMP/luci-app-mosdns/Makefile" ]; then
-    rm -rf "$PKG_DIR/luci-app-mosdns" "$PKG_DIR/geo2txt"
+     && [ -f "$MD_TMP/luci-app-mosdns/Makefile" ] \
+     && [ -f "$MD_TMP/mosdns/Makefile" ]; then
+    rm -rf "$PKG_DIR/luci-app-mosdns" "$PKG_DIR/mosdns" "$PKG_DIR/geo2txt" \
+           "$PKG_DIR/openwrt-passwall-packages/mosdns"
+    cp -r "$MD_TMP/mosdns" "$PKG_DIR/"
     cp -r "$MD_TMP/luci-app-mosdns" "$PKG_DIR/"
     if [ -f "$MD_TMP/geo2txt/Makefile" ]; then
       cp -r "$MD_TMP/geo2txt" "$PKG_DIR/"
       echo "✅ 已拷贝: geo2txt（luci-app-mosdns 依赖）"
     fi
-    echo "✅ 已拷贝: luci-app-mosdns（本体用 feeds）"
+    echo "✅ 已拷贝: sbwml mosdns + luci-app-mosdns（配套二进制包不含 /etc/init.d/mosdns，Update feeds 阶段将移除 feeds 同名包防冲突）"
   else
-    echo "::error::luci-app-mosdns 拉取失败或结构变化"
+    echo "::error::sbwml/luci-app-mosdns 拉取失败或缺少 mosdns / luci-app-mosdns Makefile"
     exit 1
   fi
   rm -rf "$MD_TMP"

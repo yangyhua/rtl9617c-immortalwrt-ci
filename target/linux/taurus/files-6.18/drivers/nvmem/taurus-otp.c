@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <asm/barrier.h>
 #include <linux/arm-smccc.h>
 #include <linux/dma-map-ops.h>
 #include <linux/io.h>
@@ -98,9 +99,11 @@ static int taurus_otp_probe(struct platform_device *pdev)
 	memset(smc_buf, TAURUS_OTP_SENTINEL, TAURUS_OTP_SIZE);
 	phyaddr = virt_to_phys(smc_buf);
 	arch_sync_dma_for_device(phyaddr, TAURUS_OTP_SIZE, DMA_BIDIRECTIONAL);
+	dsb(sy);
 	arm_smccc_smc(TAURUS_SVC_OTP_GPHY_PATCH_READ, 0, 0, phyaddr, 0, 0, 0, 0,
 		      &smc_res);
 	arch_sync_dma_for_cpu(phyaddr, TAURUS_OTP_SIZE, DMA_FROM_DEVICE);
+	dsb(sy);
 	if (smc_res.a0) {
 		if (memchr_inv(smc_buf, 0, TAURUS_OTP_GPHY_PREFIX)) {
 			dev_err(&pdev->dev, "OTP read via SMC failed: 0x%lx\n",

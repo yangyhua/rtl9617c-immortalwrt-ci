@@ -1,0 +1,582 @@
+From: crysister <crysister@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:55:00 +0800
+Subject: [PATCH] wifi: rtw89: 2.4 GHz RF/XTAL/TXPwr/DIG/RA/BFER/TWT fixes for RTL8192XBE
+
+Address weak 2.4 GHz signal and IoT instability audited against OEM
+rtk_wifi6.ko and /etc/conf/rtl8192xbe/RFE54/RTC7646:
+
+1. Shared-XTAL one-time programming: stop skipping crystal cap init in
+   rtw89_phy_cfo_init() when share_xtal is set so RTL8852C loads its
+   factory XTAL trim and RTL8192XB writes 0x7f into XSI[0x04]/[0x05]
+   (periodic CFO tracking remains disabled for share_xtal / AP mode).
+2. Restore RTL8192XB RFE54 2.4 GHz TXPWR_ByRate to OEM RTC7646 (25 dBm
+   CCK/OFDM6-12/MCS0-2/DCM, 24-21 dBm OFDM18-54, 24-20 dBm MCS3-7,
+   20-18 dBm MCS8-11), and refresh automatic VIF TX power from active
+   channel max_power on regdomain updates so boot-time iw reg set races
+   never leave 2.4 GHz pinned at 20 dBm.
+3. Fix 2.4 GHz AP DIG deafness: align OFDM/CCK PD enable bits and CCK
+   +5 dB sideband margin with OEM halbb_set_pd_lower_bound{_cck}_8192xb,
+   relax 2.4 GHz AP FA thresholds, and cap 2.4 GHz AP OFDM/CCK PD lower
+   bound at -92 dBm so weak/reconnecting IoT STAs are never deafened.
+4. Fix bf_rf_8192xb[] RF LUT entries 0x1/0x2 to match OEM
+   halrf_bf_config_rf_8192xb (0x0020c/0x00208, 0x80214), and default
+   2.4 GHz AP SU-BFER (ap_su_bfer_2g) and TWT (ap_twt_2g) off for IoT
+   compatibility while keeping 5 GHz enabled.
+5. Align RTL8192XB DPD/RFK/CCK RX gain compensation with OEM: remove
+   non-OEM 0x58e8/0x78e8[28:26]=0x6 write, preserve RFE54 0x81ac/0x82ac
+   (0x3fda0400) across nctl_table init, guard 0xd22c/0xd230 by
+   rfe_type > 50 with OEM 0x25, remove spurious RF 0x8f write in RX DCK,
+   fix TSSI 0x0308 to 0x1c, and add OEM 0x4b48/0x4ba4 CCK PD/CCA factory
+   gain offset compensation.
+6. Align AP RA initial rate thresholds (>50/>30), start unknown-RSSI AP
+   STAs at conservative init_rate_lv=2, clear en_sgi for HE STAs, move
+   CCK early-return in IE01 before rx_path_en overwrite, and fall back
+   to header RSSI when rpl_avg == 0.
+
+---
+diff --git a/drivers/net/wireless/realtek/rtw89/ap_twt.c b/drivers/net/wireless/realtek/rtw89/ap_twt.c
+index 7c8a7cf..1a0a699 100644
+--- a/drivers/net/wireless/realtek/rtw89/ap_twt.c
++++ b/drivers/net/wireless/realtek/rtw89/ap_twt.c
+@@ -667,6 +667,10 @@ void rtw89_ap_twt_add_setup(struct ieee80211_hw *hw,
+ 	if (rtwvif_link_to_vif(rtwvif_link)->type != NL80211_IFTYPE_AP)
+ 		goto out;
+ 
++	if (rtw89_chan_get(rtwdev, rtwvif_link->chanctx_idx)->band_type == RTW89_BAND_2G &&
++	    !rtw89_ap_twt_2g)
++		goto out;
++
+ 	mac_id = rtwsta_link->mac_id;
+ 	if (mac_id >= RTW89_AP_TWT_MAX_MACID)
+ 		goto out;
+diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
+index 2d3b904..eeaf42e 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -33,6 +33,10 @@ bool rtw89_ap_su_bfer = true;
+ module_param_named(ap_su_bfer, rtw89_ap_su_bfer, bool, 0644);
+ MODULE_PARM_DESC(ap_su_bfer, "Set Y to enable 2x2 VHT/HE SU-Beamformer and AP FW sounding");
+ 
++bool rtw89_ap_su_bfer_2g;
++module_param_named(ap_su_bfer_2g, rtw89_ap_su_bfer_2g, bool, 0644);
++MODULE_PARM_DESC(ap_su_bfer_2g, "Set Y to also enable AP SU-Beamformer sounding on 2.4 GHz (default N for IoT compatibility)");
++
+ bool rtw89_ap_sta_tpc = true;
+ module_param_named(ap_sta_tpc, rtw89_ap_sta_tpc, bool, 0644);
+ MODULE_PARM_DESC(ap_sta_tpc, "Set Y to enable per-STA near-field TX power control in AP mode");
+@@ -53,6 +57,10 @@ bool rtw89_ap_twt = true;
+ module_param_named(ap_twt, rtw89_ap_twt, bool, 0644);
+ MODULE_PARM_DESC(ap_twt, "Set Y to enable AP-mode 802.11ax TWT Responder");
+ 
++bool rtw89_ap_twt_2g;
++module_param_named(ap_twt_2g, rtw89_ap_twt_2g, bool, 0644);
++MODULE_PARM_DESC(ap_twt_2g, "Set Y to also enable AP-mode TWT Responder on 2.4 GHz (default N for IoT compatibility)");
++
+ #define RTW89_DEF_CHAN(_freq, _hw_val, _flags, _band)	\
+ 	{ .center_freq = _freq, .hw_value = _hw_val, .flags = _flags, .band = _band, }
+ #define RTW89_DEF_CHAN_2G(_freq, _hw_val)	\
+@@ -574,9 +582,18 @@ void rtw89_core_update_txpwr_limit(struct rtw89_dev *rtwdev)
+ 	rcu_read_lock();
+ 	rtw89_for_each_rtwvif(rtwdev, rtwvif) {
+ 		rtw89_vif_for_each_link(rtwvif, rtwvif_link, link_id) {
++			struct ieee80211_chanctx_conf *ctx;
++			int link_power;
++
+ 			bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, false);
+-			if (bss_conf->txpower != INT_MIN)
+-				power = min(power, bss_conf->txpower);
++			link_power = bss_conf->txpower;
++			if (bss_conf->txpower_type == NL80211_TX_POWER_AUTOMATIC) {
++				ctx = rcu_dereference(bss_conf->chanctx_conf);
++				if (ctx && ctx->def.chan && ctx->def.chan->max_power > 0)
++					link_power = ctx->def.chan->max_power;
++			}
++			if (link_power != INT_MIN)
++				power = min(power, link_power);
+ 		}
+ 	}
+ 	rcu_read_unlock();
+@@ -2249,10 +2266,6 @@ static void rtw89_core_rx_process_phy_ppdu_iter(void *data,
+ 	if (rtwsta_link->mac_id != phy_ppdu->mac_id || !phy_ppdu->to_self)
+ 		return;
+ 
+-	if (rtw89_is_ap_fw(rtwdev) && rtwdev->chip->ops->convert_rpl_to_rssi &&
+-	    !phy_ppdu->rpl_avg)
+-		return;
+-
+ 	if (hal->ant_diversity && hal->antenna_rx) {
+ 		ant_pos = __ffs(hal->antenna_rx);
+ 		evm_pos = ant_pos;
+@@ -2332,14 +2345,14 @@ static void rtw89_core_parse_phy_status_ie01(struct rtw89_dev *rtwdev,
+ 	phy_ppdu->stbc = le32_get_bits(ie->w2, RTW89_PHY_STS_IE01_W2_STBC);
+ 	phy_ppdu->bf = le32_get_bits(ie->w3, RTW89_PHY_STS_IE01_W3_BF);
+ 
+-	if (!phy_ppdu->hdr_2_en)
+-		phy_ppdu->rx_path_en =
+-			le32_get_bits(ie->w0, RTW89_PHY_STS_IE01_W0_RX_PATH_EN);
+-
+ 	if (phy_ppdu->ie <= RTW89_CCK_PKT &&
+ 	    phy_ppdu->rate < RTW89_HW_RATE_OFDM6)
+ 		return;
+ 
++	if (!phy_ppdu->hdr_2_en)
++		phy_ppdu->rx_path_en =
++			le32_get_bits(ie->w0, RTW89_PHY_STS_IE01_W0_RX_PATH_EN);
++
+ 	if (!phy_ppdu->to_self)
+ 		return;
+ 
+@@ -6797,7 +6810,7 @@ static void rtw89_init_he_cap(struct rtw89_dev *rtwdev,
+ 
+ 	he_cap->has_he = true;
+ 	mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
+-	if (iftype == NL80211_IFTYPE_AP && rtw89_ap_twt_supported(rtwdev))
++	if (iftype == NL80211_IFTYPE_AP && rtw89_ap_twt_band_supported(rtwdev, band))
+ 		mac_cap_info[0] |= IEEE80211_HE_MAC_CAP0_TWT_RES;
+ 	if (iftype == NL80211_IFTYPE_STATION)
+ 		mac_cap_info[1] = IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US;
+@@ -6839,7 +6852,8 @@ static void rtw89_init_he_cap(struct rtw89_dev *rtwdev,
+ 	phy_cap_info[5] = no_ng16 ? 0 :
+ 			  IEEE80211_HE_PHY_CAP5_NG16_SU_FEEDBACK |
+ 			  IEEE80211_HE_PHY_CAP5_NG16_MU_FEEDBACK;
+-	if (iftype == NL80211_IFTYPE_AP && rtw89_ap_su_bfer_supported(rtwdev)) {
++	if (iftype == NL80211_IFTYPE_AP &&
++	    rtw89_ap_su_bfer_band_supported(rtwdev, band)) {
+ 		phy_cap_info[3] |= IEEE80211_HE_PHY_CAP3_SU_BEAMFORMER;
+ 		phy_cap_info[5] |=
+ 			IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_2;
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+index bb128c0..140ff44 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6251,6 +6251,8 @@ struct rtw89_phy_bb_gain_info_be {
+ struct rtw89_phy_efuse_gain {
+ 	bool offset_valid;
+ 	bool comp_valid;
++	bool cck_pd_base_valid;
++	u8 cck_pd_base[3];
+ 	s8 offset[RF_PATH_MAX][RTW89_GAIN_OFFSET_NR]; /* S(8, 0) */
+ 	s8 offset2[RF_PATH_MAX][RTW89_GAIN_OFFSET_NR]; /* S(8, 0) */
+ 	s8 offset_base[RTW89_PHY_NUM]; /* S(8, 4) */
+@@ -8226,11 +8228,13 @@ static inline bool rtw89_is_ap_fw(struct rtw89_dev *rtwdev)
+ }
+ 
+ extern bool rtw89_ap_su_bfer;
++extern bool rtw89_ap_su_bfer_2g;
+ extern bool rtw89_ap_sta_tpc;
+ extern bool rtw89_ap_sta_tpc_8852c;
+ extern bool rtw89_ap_bss_color_detect;
+ extern bool rtw89_ap_spatial_reuse;
+ extern bool rtw89_ap_twt;
++extern bool rtw89_ap_twt_2g;
+ 
+ static inline bool rtw89_ap_su_bfer_supported(struct rtw89_dev *rtwdev)
+ {
+@@ -8240,6 +8244,13 @@ static inline bool rtw89_ap_su_bfer_supported(struct rtw89_dev *rtwdev)
+ 	       rtw89_is_rtl8852c_mac(rtwdev);
+ }
+ 
++static inline bool rtw89_ap_su_bfer_band_supported(struct rtw89_dev *rtwdev,
++						   enum nl80211_band band)
++{
++	return rtw89_ap_su_bfer_supported(rtwdev) &&
++	       (band != NL80211_BAND_2GHZ || rtw89_ap_su_bfer_2g);
++}
++
+ static inline bool rtw89_ap_thermal_guard_supported(struct rtw89_dev *rtwdev)
+ {
+ 	return rtw89_is_ap_fw(rtwdev) &&
+@@ -8272,6 +8283,13 @@ static inline bool rtw89_ap_twt_supported(struct rtw89_dev *rtwdev)
+ 	       rtw89_is_rtl8852c_mac(rtwdev);
+ }
+ 
++static inline bool rtw89_ap_twt_band_supported(struct rtw89_dev *rtwdev,
++					       enum nl80211_band band)
++{
++	return rtw89_ap_twt_supported(rtwdev) &&
++	       (band != NL80211_BAND_2GHZ || rtw89_ap_twt_2g);
++}
++
+ static inline void rtw89_ap_twt_tx_status(struct rtw89_dev *rtwdev,
+ 					  struct sk_buff *skb, bool acked)
+ {
+diff --git a/drivers/net/wireless/realtek/rtw89/mac.c b/drivers/net/wireless/realtek/rtw89/mac.c
+index 292e316..1b96154 100644
+--- a/drivers/net/wireless/realtek/rtw89/mac.c
++++ b/drivers/net/wireless/realtek/rtw89/mac.c
+@@ -7026,8 +7026,8 @@ void rtw89_mac_bf_bfer_rf_init(struct rtw89_dev *rtwdev)
+ 		{ 0xb, 0x630, 0x0d723, 0x0d723 },
+ 	};
+ 	static const struct rtw89_bf_rf_lut bf_rf_8192xb[] = {
+-		{ 0x1, 0x630, 0x0120c, 0x0120c },
+-		{ 0x2, 0x7ff, 0x81214, 0x81214 },
++		{ 0x1, 0x630, 0x0020c, 0x00208 },
++		{ 0x2, 0x7ff, 0x80214, 0x80214 },
+ 		{ 0x3, 0x630, 0x0d79c, 0x0d79c },
+ 		{ 0xa, 0x630, 0x0d743, 0x0d743 },
+ 		{ 0xb, 0x630, 0x0d723, 0x0d723 },
+@@ -7274,7 +7274,9 @@ static void rtw89_mac_bf_bfer_assoc_ax(struct rtw89_dev *rtwdev,
+ 	u16 aid = sta->aid;
+ 	int i, slot_idx = -1, ret;
+ 
+-	if (vif->type != NL80211_IFTYPE_AP || !rtw89_ap_su_bfer_supported(rtwdev))
++	if (vif->type != NL80211_IFTYPE_AP ||
++	    !rtw89_ap_su_bfer_supported(rtwdev) ||
++	    (chan->band_type == RTW89_BAND_2G && !rtw89_ap_su_bfer_2g))
+ 		return;
+ 
+ 	if (!aid || aid > 2007)
+diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
+index 625e32b..b2b5e39 100644
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -2728,6 +2728,13 @@ static int rtw89_ops_get_txpower(struct ieee80211_hw *hw,
+ 	rcu_read_lock();
+ 	bss_conf = rtw89_vif_rcu_dereference_link(rtwvif_link, false);
+ 	txpower = bss_conf->txpower;
++	if (bss_conf->txpower_type == NL80211_TX_POWER_AUTOMATIC) {
++		struct ieee80211_chanctx_conf *ctx =
++			rcu_dereference(bss_conf->chanctx_conf);
++
++		if (ctx && ctx->def.chan && ctx->def.chan->max_power > 0)
++			txpower = ctx->def.chan->max_power;
++	}
+ 	rcu_read_unlock();
+ 
+ 	if (txpower == INT_MIN && !rtwdev->ops->assign_vif_chanctx &&
+diff --git a/drivers/net/wireless/realtek/rtw89/phy.c b/drivers/net/wireless/realtek/rtw89/phy.c
+index 8a3594b..7bec9d9 100644
+--- a/drivers/net/wireless/realtek/rtw89/phy.c
++++ b/drivers/net/wireless/realtek/rtw89/phy.c
+@@ -504,6 +504,8 @@ static void rtw89_phy_ra_sta_update(struct rtw89_dev *rtwdev,
+ 	ra->stbc_cap = stbc_en;
+ 	ra->ldpc_cap = ldpc_en;
+ 	ra->ss_num = min(link_sta->rx_nss, rtwdev->hal.tx_nss) - 1;
++	if (mode & RTW89_RA_MODE_HE)
++		sgi = false;
+ 	ra->en_sgi = sgi;
+ 	ra->ra_mask = ra_mask;
+ 	ra->fix_giltf_en = fix_giltf_en;
+@@ -548,9 +550,9 @@ static u8 rtw89_phy_ra_get_init_rate_lv(struct rtw89_sta_link *rtwsta_link)
+ {
+ 	u8 rssi = ewma_rssi_read(&rtwsta_link->avg_rssi) >> RSSI_FACTOR;
+ 
+-	if (rssi > 40)
++	if (rssi > 50)
+ 		return 1;
+-	if (rssi > 20)
++	if (rssi > 30)
+ 		return 2;
+ 	if (rssi > 1)
+ 		return 3;
+@@ -884,6 +886,8 @@ void rtw89_phy_ra_assoc(struct rtw89_dev *rtwdev, struct rtw89_sta_link *rtwsta_
+ 
+ 	ra->init_rate_lv = rtw89_phy_ra_get_init_rate_lv(rtwsta_link);
+ 	ra->rssi_unknown = !ra->init_rate_lv;
++	if (rtw89_is_ap_fw(rtwdev) && !ra->init_rate_lv)
++		ra->init_rate_lv = 2;
+ 	ra->upd_all = 1;
+ 	rtw89_debug(rtwdev, RTW89_DBG_RA,
+ 		    "ra assoc: macid = %d, mode = %d, bw = %d, nss = %d, lv = %d",
+@@ -2273,9 +2277,17 @@ static void rtw89_phy_init_rf_nctl(struct rtw89_dev *rtwdev)
+ 	struct rtw89_fw_elm_info *elm_info = &rtwdev->fw.elm_info;
+ 	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	const struct rtw89_phy_table *nctl_table;
++	bool preserve_dpd_bnd = chip->chip_id == RTL8192XB &&
++				rtw89_is_ap_fw(rtwdev);
++	u32 save_81ac = 0, save_82ac = 0;
+ 
+ 	rtw89_phy_preinit_rf_nctl(rtwdev);
+ 
++	if (preserve_dpd_bnd) {
++		save_81ac = rtw89_phy_read32(rtwdev, 0x81ac);
++		save_82ac = rtw89_phy_read32(rtwdev, 0x82ac);
++	}
++
+ 	if (elm_info->rf_nctl)
+ 		nctl_table = elm_info->rf_nctl;
+ 	else if (rtwdev->variant && rtwdev->variant->nctl_table_override)
+@@ -2284,6 +2296,11 @@ static void rtw89_phy_init_rf_nctl(struct rtw89_dev *rtwdev)
+ 		nctl_table = chip->nctl_table;
+ 	rtw89_phy_init_reg(rtwdev, nctl_table, false, rtw89_phy_config_bb_reg, NULL);
+ 
++	if (preserve_dpd_bnd && save_81ac && save_82ac) {
++		rtw89_phy_write32(rtwdev, 0x81ac, save_81ac);
++		rtw89_phy_write32(rtwdev, 0x82ac, save_82ac);
++	}
++
+ 	if (chip->nctl_post_table)
+ 		rtw89_rfk_parser(rtwdev, chip->nctl_post_table);
+ }
+@@ -5464,8 +5481,7 @@ static void rtw89_phy_cfo_init(struct rtw89_dev *rtwdev)
+ 	cfo->residual_cfo_acc = 0;
+ 	rtw89_debug(rtwdev, RTW89_DBG_CFO, "Default xcap=%0x\n",
+ 		    cfo->crystal_cap_default);
+-	if (!cfo->share_xtal)
+-		rtw89_phy_cfo_set_crystal_cap(rtwdev, cfo->crystal_cap_default, true);
++	rtw89_phy_cfo_set_crystal_cap(rtwdev, cfo->crystal_cap_default, true);
+ 	rtw89_dcfo_comp_init(rtwdev);
+ 	cfo->cfo_timer_ms = 2000;
+ 	cfo->cfo_trig_by_timer_en = false;
+@@ -8432,6 +8448,7 @@ static void rtw89_phy_dig_update_gain_para(struct rtw89_dev *rtwdev,
+ static const u8 rssi_nolink = 22;
+ static const u8 igi_rssi_th[IGI_RSSI_TH_NUM] = {68, 84, 90, 98, 104};
+ static const u16 fa_th_2g[FA_TH_NUM] = {22, 44, 66, 88};
++static const u16 fa_th_2g_ap[FA_TH_NUM] = {60, 120, 200, 300};
+ static const u16 fa_th_5g[FA_TH_NUM] = {4, 8, 12, 16};
+ static const u16 fa_th_nolink[FA_TH_NUM] = {196, 352, 440, 528};
+ 
+@@ -8468,7 +8485,12 @@ static void rtw89_phy_dig_update_para(struct rtw89_dev *rtwdev,
+ 	case RTW89_BAND_2G:
+ 		dig->lna_gain = dig->lna_gain_g;
+ 		dig->tia_gain = dig->tia_gain_g;
+-		fa_th_src = is_linked ? fa_th_2g : fa_th_nolink;
++		if (!is_linked)
++			fa_th_src = fa_th_nolink;
++		else if (rtw89_phy_is_ap_mode(rtwdev))
++			fa_th_src = fa_th_2g_ap;
++		else
++			fa_th_src = fa_th_2g;
+ 		dig->force_gaincode_idx_en = false;
+ 		dig->dyn_pd_th_en = true;
+ 		break;
+@@ -8781,6 +8803,11 @@ static u32 __rtw89_phy_dig_dyn_pd_th(struct rtw89_dev *rtwdev,
+ 
+ 	if (enable) {
+ 		pd_val = (ofdm_cca_th - under_region - PD_TH_MIN_RSSI) >> 1;
++		/* On 2.4 GHz APs, keep OFDM PD lower bound <= -92 dBm (pd_val <= 5)
++		 * so a close STA + OBSS noise never deafens weak/reconnecting IoT STAs.
++		 */
++		if (rtw89_phy_is_ap_mode(rtwdev) && chan->band_type == RTW89_BAND_2G)
++			pd_val = min_t(u32, pd_val, 5);
+ 		rtw89_debug(rtwdev, RTW89_DBG_DIG,
+ 			    "igi=%d, ofdm_ccaTH=%d, backoff=%d, PD_low=%d\n",
+ 			    final_rssi, ofdm_cca_th, under_region, pd_val);
+@@ -8803,6 +8830,7 @@ static void rtw89_phy_dig_dyn_pd_th(struct rtw89_dev *rtwdev,
+ 	u8 final_rssi, under_region = dig->pd_low_th_ofst;
+ 	struct rtw89_entity_conf conf;
+ 	const struct rtw89_chan *chan;
++	bool ofdm_en, cck_en;
+ 	s8 cck_cca_th;
+ 	u32 pd_val;
+ 
+@@ -8811,31 +8839,44 @@ static void rtw89_phy_dig_dyn_pd_th(struct rtw89_dev *rtwdev,
+ 
+ 	if (hal->disabled_dm_bitmap & BIT(RTW89_DM_DIG_PD)) {
+ 		pd_val = hal->fixed_dig_pd_th;
++		ofdm_en = enable;
+ 
+ 		rtw89_debug(rtwdev, RTW89_DBG_DIG,
+ 			    "Fixed DIG: PD_low=%d\n", pd_val);
+ 	} else {
+ 		pd_val = __rtw89_phy_dig_dyn_pd_th(rtwdev, bb, rssi, enable, chan);
++		ofdm_en = enable && pd_val > 0;
+ 	}
+ 	dig->bak_dig = pd_val;
+ 
+ 	rtw89_phy_write32_idx(rtwdev, dig_regs->seg0_pd_reg,
+ 			      dig_regs->pd_lower_bound_mask, pd_val, bb->phy_idx);
+ 	rtw89_phy_write32_idx(rtwdev, dig_regs->seg0_pd_reg,
+-			      dig_regs->pd_spatial_reuse_en, enable, bb->phy_idx);
++			      dig_regs->pd_spatial_reuse_en, ofdm_en, bb->phy_idx);
+ 
+ 	if (!hal->support_cckpd)
+ 		return;
+ 
+ 	if (hal->disabled_dm_bitmap & BIT(RTW89_DM_DIG_PD)) {
+ 		pd_val = hal->fixed_dig_cck_pd_th;
++		cck_en = enable;
+ 
+ 		rtw89_debug(rtwdev, RTW89_DBG_DIG,
+ 			    "Fixed DIG: cck_PD_low=((%d))dB\n", pd_val);
+ 	} else {
++		int raw_cck_th;
++
+ 		final_rssi = min_t(u8, rssi, dig->igi_rssi);
+ 		under_region = rtw89_phy_dig_cal_under_region(rtwdev, bb, chan);
+-		cck_cca_th = max_t(s8, final_rssi - under_region, CCKPD_TH_MIN_RSSI);
++		/* OEM halbb_set_pd_lower_bound_cck_8192xb uses +5 dB (not +7 dB) */
++		if (rtwdev->chip->chip_gen == RTW89_CHIP_AX && under_region >= 2)
++			under_region -= 2;
++		raw_cck_th = (int)final_rssi - (int)under_region;
++		cck_en = enable && raw_cck_th > PD_TH_MIN_RSSI;
++		cck_cca_th = max_t(s8, raw_cck_th, CCKPD_TH_MIN_RSSI);
++		/* Keep 2.4 GHz AP CCK PD lower bound <= -92 dBm (18 - 110) */
++		if (rtw89_phy_is_ap_mode(rtwdev) && chan->band_type == RTW89_BAND_2G)
++			cck_cca_th = min_t(s8, cck_cca_th, 18);
+ 		pd_val = (u32)(cck_cca_th - IGI_RSSI_MAX);
+ 
+ 		rtw89_debug(rtwdev, RTW89_DBG_DIG,
+@@ -8844,7 +8885,7 @@ static void rtw89_phy_dig_dyn_pd_th(struct rtw89_dev *rtwdev,
+ 	}
+ 
+ 	rtw89_phy_write32_idx(rtwdev, dig_regs->bmode_pd_reg,
+-			      dig_regs->bmode_cca_rssi_limit_en, enable, bb->phy_idx);
++			      dig_regs->bmode_cca_rssi_limit_en, cck_en, bb->phy_idx);
+ 	rtw89_phy_write32_idx(rtwdev, dig_regs->bmode_pd_lower_bound_reg,
+ 			      dig_regs->bmode_rssi_nocca_low_th_mask, pd_val, bb->phy_idx);
+ }
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+index d625a3e..6948841 100644
+--- a/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb.c
+@@ -1770,6 +1770,12 @@ static void rtw8192xb_bb_sethw(struct rtw89_dev *rtwdev)
+ 		rtw89_phy_read32_mask(rtwdev, R_RPL_BIAS_COMP, B_RPL_BIAS_COMP_MASK);
+ 	gain->offset_base[RTW89_PHY_1] =
+ 		rtw89_phy_read32_mask(rtwdev, R_RPL_BIAS_COMP1, B_RPL_BIAS_COMP1_MASK);
++
++	/* OEM halbb_ic_hw_setting_init_8192xb: save baseline CCK PD/CCA thresholds */
++	gain->cck_pd_base[0] = rtw89_phy_read32_mask(rtwdev, 0x4b48, 0x000000ff);
++	gain->cck_pd_base[1] = rtw89_phy_read32_mask(rtwdev, 0x4b48, 0x00ff0000);
++	gain->cck_pd_base[2] = rtw89_phy_read32_mask(rtwdev, 0x4ba4, 0x000000ff);
++	gain->cck_pd_base_valid = true;
+ }
+ 
+ static void rtw8192xb_set_channel_bb(struct rtw89_dev *rtwdev,
+@@ -2175,13 +2181,6 @@ static void rtw8192xb_set_tx_shape(struct rtw89_dev *rtwdev,
+ 			      B_P0_DAC_COMP_POST_DPD_EN);
+ 	rtw89_phy_write32_set(rtwdev, R_P1_DAC_COMP_POST_DPD_EN,
+ 			      B_P1_DAC_COMP_POST_DPD_EN);
+-
+-	if (rtw89_is_ap_fw(rtwdev)) {
+-		rtw89_phy_write32_mask(rtwdev, R_P0_DPD_PW_OFST_SRC_SEL,
+-				       B_P0_DPD_PW_OFST_SRC_SEL_MASK, 0x6);
+-		rtw89_phy_write32_mask(rtwdev, R_P1_DPD_PW_OFST_SRC_SEL,
+-				       B_P1_DPD_PW_OFST_SRC_SEL_MASK, 0x6);
+-	}
+ }
+ 
+ static void rtw8192xb_set_txpwr_diff(struct rtw89_dev *rtwdev,
+@@ -2400,6 +2399,31 @@ static void rtw8192xb_bb_cfg_rx_path(struct rtw89_dev *rtwdev, u8 rx_path)
+ 		}
+ 		rtw89_phy_write32_mask(rtwdev, R_RXHE, B_RXHE_USER_MAX, 8);
+ 	}
++
++	/* OEM halbb_ctrl_rx_path_8192xb: compensate 2G CCK PD/CCA thresholds
++	 * by factory 2G CCK RX gain offset for active RX path(s).
++	 */
++	if (rtwdev->efuse_gain.cck_pd_base_valid) {
++		struct rtw89_phy_efuse_gain *gain = &rtwdev->efuse_gain;
++		s32 cck_ofst = 0;
++
++		if (gain->offset_valid) {
++			if (rx_path == RF_PATH_A)
++				cck_ofst = gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_2G_CCK];
++			else if (rx_path == RF_PATH_B)
++				cck_ofst = gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_2G_CCK];
++			else
++				cck_ofst = (gain->offset[RF_PATH_A][RTW89_GAIN_OFFSET_2G_CCK] +
++					    gain->offset[RF_PATH_B][RTW89_GAIN_OFFSET_2G_CCK]) >> 1;
++		}
++
++		rtw89_phy_write32_mask(rtwdev, 0x4b48, 0x000000ff,
++				       ((s32)gain->cck_pd_base[0] - cck_ofst) & 0xff);
++		rtw89_phy_write32_mask(rtwdev, 0x4b48, 0x00ff0000,
++				       ((s32)gain->cck_pd_base[1] - cck_ofst) & 0xff);
++		rtw89_phy_write32_mask(rtwdev, 0x4ba4, 0x000000ff,
++				       ((s32)gain->cck_pd_base[2] - cck_ofst) & 0xff);
++	}
+ }
+ 
+ static void rtw8192xb_ctrl_tx_path_tmac(struct rtw89_dev *rtwdev, u8 tx_path,
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
+index 08d753c..2da59cb 100644
+--- a/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_rfk.c
+@@ -437,9 +437,6 @@ static void rtw8192xb_rx_dck_path(struct rtw89_dev *rtwdev,
+ 		udelay(2);
+ 	}
+ 
+-	rtw89_phy_write32_mask(rtwdev, 0x5670, BIT(1), 0);
+-	rtw89_write_rf(rtwdev, path, 0x8f, GENMASK(11, 9), 0x1);
+-	rtw89_phy_write32_mask(rtwdev, 0x5670, BIT(1), 1);
+ 	rtw89_phy_write32(rtwdev, 0x80ac, 0xfc050001);
+ 	rtw89_phy_write32(rtwdev, 0x80ac, 0x7c050001);
+ 	rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0x34);
+@@ -460,7 +457,6 @@ static void rtw8192xb_rx_dck_path(struct rtw89_dev *rtwdev,
+ 	rtw89_phy_write32(rtwdev, 0x8034, reg_8034);
+ 	rtw89_phy_write32(rtwdev, 0x80d4, reg_80d4);
+ 	rtw89_phy_write32_mask(rtwdev, 0x5670, BIT(1), 0);
+-	rtw89_write_rf(rtwdev, path, 0x8f, GENMASK(11, 9), 0x0);
+ }
+ 
+ void rtw8192xb_rfk_rx_dck(struct rtw89_dev *rtwdev)
+@@ -985,7 +981,7 @@ static void rtw8192xb_tssi_set_sys(struct rtw89_dev *rtwdev,
+ 	rtw89_phy_write32_mask(rtwdev, 0x32bc, 0x000ffff0, 0xb5b5);
+ 	rtw89_phy_write32_mask(rtwdev, 0x0300, 0xff000000, 0x16);
+ 	rtw89_phy_write32_mask(rtwdev, 0x0304, 0x0000ffff, 0x1f19);
+-	rtw89_phy_write32_mask(rtwdev, 0x0308, 0xff000000, 0x1f);
++	rtw89_phy_write32_mask(rtwdev, 0x0308, 0xff000000, 0x1c);
+ 	rtw89_phy_write32_mask(rtwdev, 0x0314, 0xffff0000, 0x2041);
+ 	rtw89_phy_write32(rtwdev, 0x0318, 0x20012041);
+ 	rtw89_phy_write32_mask(rtwdev, 0x0324, 0xffff0000, 0x2001);
+@@ -1653,6 +1649,11 @@ void rtw8192xb_dpk_init(struct rtw89_dev *rtwdev)
+ 	dpk->is_dpk_enable = true;
+ 	dpk->is_dpk_reload_en = false;
+ 
++	if (rtw89_is_ap_fw(rtwdev) && rtwdev->efuse.rfe_type == 54) {
++		rtw89_phy_write32(rtwdev, 0x81ac, 0x3fda0400);
++		rtw89_phy_write32(rtwdev, 0x82ac, 0x3fda0400);
++	}
++
+ 	for (path = RF_PATH_A; path < RF_PATH_NUM_8192XB; path++) {
+ 		dpk->bnd_dpd[path] = rtw89_phy_read32_mask(rtwdev, 0x81ac + (path << 8),
+ 							   0xfc0000);
+@@ -1662,8 +1663,10 @@ void rtw8192xb_dpk_init(struct rtw89_dev *rtwdev)
+ 	dpk->edpk_dgain_thrs = 0xa00;
+ 	dpk->edpk_en = device_property_read_bool(rtwdev->dev, "realtek,pa-coupler");
+ 
+-	rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd22c, 0x1f800000, 0x29);
+-	rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd230, 0x0003ffff, 0x24924);
++	if (rtwdev->efuse.rfe_type > 50) {
++		rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd22c, 0x1f800000, 0x25);
++		rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd230, 0x0003ffff, 0x24924);
++	}
+ }
+ 
+ enum rtw8192xb_dpk_id {
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
+index d022c22..638f038 100644
+--- a/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
+@@ -8900,9 +8900,9 @@ static const struct rtw89_reg2_def rtw89_8192xb_ap_rfe54_bb_regs[] = {
+ 	{0x00007860, 0x1000021A},
+ 	{0x000058D8, 0x80080174},
+ 	{0x000078D8, 0x80080174},
+-	{0x000081AC, 0x3FCE0400},
++	{0x000081AC, 0x3FDA0400},
+ 	{0x000081B0, 0x3F914100},
+-	{0x000082AC, 0x3FCE0400},
++	{0x000082AC, 0x3FDA0400},
+ 	{0x000082B0, 0x3F914100},
+ 	{0x000081F0, 0x0000F078},
+ 	{0x000082F0, 0x0000F078},
+@@ -9974,17 +9974,17 @@ const struct rtw89_phy_table rtw89_8192xb_ap_rfe54_radiob_table = {
+ };
+ 
+ static const struct rtw89_txpwr_byrate_cfg rtw89_8192xb_ap_rfe54_txpwr_byrate[] = {
+-	{ 0, 0, 0, 0, 4, 0x58585858, },
+-	{ 0, 0, 1, 0, 4, 0x58585858, },
+-	{ 0, 0, 1, 4, 4, 0x54545858, },
+-	{ 0, 0, 2, 0, 4, 0x54585858, },
+-	{ 0, 0, 2, 4, 4, 0x50505054, },
+-	{ 0, 0, 2, 8, 4, 0x44484c4c, },
+-	{ 0, 0, 3, 0, 4, 0x58585858, },
+-	{ 0, 1, 2, 0, 4, 0x54545858, },
+-	{ 0, 1, 2, 4, 4, 0x50505054, },
+-	{ 0, 1, 2, 8, 4, 0x44484c4c, },
+-	{ 0, 1, 3, 0, 4, 0x58585858, },
++	{ 0, 0, 0, 0, 4, 0x64646464, },
++	{ 0, 0, 1, 0, 4, 0x60646464, },
++	{ 0, 0, 1, 4, 4, 0x54585c60, },
++	{ 0, 0, 2, 0, 4, 0x60646464, },
++	{ 0, 0, 2, 4, 4, 0x5054585c, },
++	{ 0, 0, 2, 8, 4, 0x48484c50, },
++	{ 0, 0, 3, 0, 4, 0x64646464, },
++	{ 0, 1, 2, 0, 4, 0x60646464, },
++	{ 0, 1, 2, 4, 4, 0x5054585c, },
++	{ 0, 1, 2, 8, 4, 0x48484c50, },
++	{ 0, 1, 3, 0, 4, 0x64646464, },
+ 	{ 0, 0, 4, 1, 4, 0x00000000, },
+ 	{ 0, 0, 4, 0, 1, 0x00000000, },
+ 	{ 1, 0, 1, 0, 4, 0x50505050, },
