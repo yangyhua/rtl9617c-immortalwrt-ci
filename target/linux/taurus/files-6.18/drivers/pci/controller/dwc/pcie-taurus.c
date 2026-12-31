@@ -2,6 +2,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -17,6 +18,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/version.h>
 #include <linux/sizes.h>
 #include <linux/soc/realtek/taurus-soc.h>
 #include <linux/spinlock.h>
@@ -1152,8 +1154,48 @@ static void taurus_pcie_host_deinit(struct dw_pcie_rp *pp)
 	}
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+static int taurus_pcie_msi_init(struct dw_pcie_rp *pp)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	struct device *dev = pci->dev;
+	u64 *msi_vaddr = NULL;
+	int ret;
+
+	ret = dw_pcie_msi_host_init(pp);
+	if (ret)
+		return ret;
+
+	/*
+	 * Linux 7.0+ dw_pcie_msi_host_init() defaults pp->msi_data to
+	 * pp->cfg0_base (0xa0001000 / 0xb0001000 on Taurus) when it fits in
+	 * 32 bits. Taurus inbound PCIe ATU only maps DDR (0x00000000..0x9fffffff),
+	 * so MSI writes targeting cfg0_base never trigger iMSI-RX and leave
+	 * PCIe Wi-Fi (rtw89) unable to receive interrupts. Allocate a 32-bit
+	 * DDR coherent target address instead, matching Linux 6.18 behavior.
+	 */
+	ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
+	if (!ret)
+		msi_vaddr = dmam_alloc_coherent(dev, sizeof(u64),
+						&pp->msi_data, GFP_KERNEL);
+	if (!msi_vaddr) {
+		dev_err(dev, "failed to allocate 32-bit MSI address\n");
+		dw_pcie_free_msi(pp);
+		return -ENOMEM;
+	}
+
+	pp->use_imsi_rx = true;
+	dev_info(dev, "MSI target address %pad\n", &pp->msi_data);
+
+	return 0;
+}
+#endif
+
 static const struct dw_pcie_host_ops taurus_pcie_host_ops = {
 	.init = taurus_pcie_host_init,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	.msi_init = taurus_pcie_msi_init,
+#endif
 	.post_init = taurus_pcie_host_post_init,
 	.deinit = taurus_pcie_host_deinit,
 };

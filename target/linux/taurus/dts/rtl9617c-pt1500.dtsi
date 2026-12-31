@@ -50,6 +50,36 @@
 			reg = <0 0x0ffc0000 0 0x40000>;
 			no-map;
 		};
+		/*
+		 * PE0/PE1 ATU windows shadow these physical DDR regions with PE
+		 * firmware and NI/PCIe/DMA MMIO. Keep Linux skb/DMA pools out.
+		 * Each region must be its own child node because Linux 6.13+/7.x
+		 * __reserved_mem_reserve_reg() only honors the first reg entry.
+		 */
+		pe-atu-imem@fc00000 {
+			reg = <0 0x0fc00000 0 0x00010000>;
+			no-map;
+		};
+		pe-atu-ni@10000000 {
+			reg = <0 0x10000000 0 0x00100000>;
+			no-map;
+		};
+		pe-atu-radio0@11000000 {
+			reg = <0 0x11000000 0 0x00100000>;
+			no-map;
+		};
+		pe-atu-radio1@12000000 {
+			reg = <0 0x12000000 0 0x00100000>;
+			no-map;
+		};
+		pe-atu-dmalso@13000000 {
+			reg = <0 0x13000000 0 0x00100000>;
+			no-map;
+		};
+		pe-atu-boot@1fc00000 {
+			reg = <0 0x1fc00000 0 0x00010000>;
+			no-map;
+		};
 	};
 
 	pt1500_leds: leds {

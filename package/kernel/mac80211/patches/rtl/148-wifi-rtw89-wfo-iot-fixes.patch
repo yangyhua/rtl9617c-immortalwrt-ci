@@ -1,0 +1,176 @@
+From: crysister <crysister@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:52:00 +0800
+Subject: [PATCH] wifi: rtw89: WFO IoT fixes (NI TX ACK accounting, RSSI stats, HIQ port & BCMC rate, PS flag)
+
+Fix four WFO/mac80211 bugs that disproportionately affect 2.4 GHz IoT
+stations:
+
+1. Wire RTL9617C WFO ABI 0x00010005 account_ni_tx_ack() callback to
+   ieee80211_tx_shortcut_ack() so confirmed PE1 NI downlink ACKs reset
+   sta->deflink.status_stats.lost_packets and prevent false-positive
+   DISASSOC_LOW_ACK disconnections.
+2. Report NL80211_STA_INFO_SIGNAL(_AVG) and CHAIN_SIGNAL(_AVG) in
+   rtw89_ops_sta_statistics() from hardware PPDU_STS avg_rssi/rssi[] so
+   WFO-offloaded stations no longer show stale or 0 dBm signal in iw/LuCI.
+3. Propagate desc_info->port to WFO TXWD MULTIPORT_ID (fixes multi-SSID
+   DTIM/HIQ multicast delivery) and populate BCMC data frame rates from
+   bss_conf->basic_rates + active band instead of defaulting to CCK 1M.
+4. Maintain RTW89_REMOTE_STA_IN_PS in rtw89_ops_sta_notify() so AP
+   schedulers know when a remote STA is sleeping.
+
+---
+diff --git a/drivers/net/wireless/realtek/rtw89/mac80211.c b/drivers/net/wireless/realtek/rtw89/mac80211.c
+index e7eaa1f..625e32b 100644
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -1404,6 +1404,12 @@ static void rtw89_ops_sta_notify(struct ieee80211_hw *hw,
+ 				 struct ieee80211_sta *sta)
+ {
+ 	struct rtw89_dev *rtwdev = hw->priv;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++
++	if (cmd == STA_NOTIFY_SLEEP)
++		set_bit(RTW89_REMOTE_STA_IN_PS, rtwsta->flags);
++	else
++		clear_bit(RTW89_REMOTE_STA_IN_PS, rtwsta->flags);
+ 
+ 	rtw89_wfo_sta_notify(rtwdev, vif, sta, cmd == STA_NOTIFY_SLEEP);
+ 	rtw89_mac_bf_bfer_sta_notify(rtwdev, sta, cmd == STA_NOTIFY_SLEEP);
+@@ -1656,8 +1662,11 @@ static void rtw89_ops_sta_statistics(struct ieee80211_hw *hw,
+ 				     struct ieee80211_sta *sta,
+ 				     struct station_info *sinfo)
+ {
++	struct rtw89_dev *rtwdev = hw->priv;
+ 	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
+ 	struct rtw89_sta_link *rtwsta_link;
++	unsigned long raw_rssi;
++	u8 i, max_chains;
+ 
+ 	rtwsta_link = rtw89_get_designated_link(rtwsta);
+ 	if (unlikely(!rtwsta_link))
+@@ -1665,6 +1674,30 @@ static void rtw89_ops_sta_statistics(struct ieee80211_hw *hw,
+ 
+ 	sinfo->txrate = rtwsta_link->ra_report.txrate;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
++
++	raw_rssi = ewma_rssi_read(&rtwsta_link->avg_rssi);
++	if (raw_rssi) {
++		s8 dbm = RTW89_RSSI_RAW_TO_DBM(raw_rssi);
++
++		sinfo->signal = dbm;
++		sinfo->signal_avg = dbm;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL) |
++				 BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
++	}
++
++	max_chains = min_t(u8, rtwdev->chip->rf_path_num, IEEE80211_MAX_CHAINS);
++	sinfo->chains = 0;
++	for (i = 0; i < max_chains; i++) {
++		raw_rssi = ewma_rssi_read(&rtwsta_link->rssi[i]);
++		if (!raw_rssi)
++			continue;
++		sinfo->chains |= BIT(i);
++		sinfo->chain_signal[i] = RTW89_RSSI_RAW_TO_DBM(raw_rssi);
++		sinfo->chain_signal_avg[i] = sinfo->chain_signal[i];
++	}
++	if (sinfo->chains)
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL) |
++				 BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL_AVG);
+ }
+ 
+ static
+diff --git a/drivers/net/wireless/realtek/rtw89/wfo.c b/drivers/net/wireless/realtek/rtw89/wfo.c
+index 5857aa3..8ca2fd3 100644
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -20,8 +20,8 @@
+ #include <net/mac80211.h>
+ 
+ #include <linux/rtl9617c-wfo.h>
+-#if !defined(RTL9617C_WFO_ABI_VERSION) || RTL9617C_WFO_ABI_VERSION < 0x00010004U
+-#error "<linux/rtl9617c-wfo.h> is older than WFO ABI 0x00010004; refresh kernel build tree (make target/linux/clean && make target/linux/compile) or sync target/linux/taurus/files-6.18/include/linux/rtl9617c-wfo.h"
++#if !defined(RTL9617C_WFO_ABI_VERSION) || RTL9617C_WFO_ABI_VERSION < 0x00010005U
++#error "<linux/rtl9617c-wfo.h> is older than WFO ABI 0x00010005; refresh kernel build tree (make target/linux/clean && make target/linux/compile) or sync target/linux/taurus/files-6.18/include/linux/rtl9617c-wfo.h"
+ #endif
+ 
+ #include "ap_muru.h"
+@@ -1898,6 +1898,27 @@ static void rtw89_wfo_host_replay_state(void *host_ctx)
+ 				       rtw89_wfo_replay_sta_full_iter, &fr);
+ }
+ 
++static void rtw89_wfo_host_account_ni_tx_ack(void *host_ctx,
++					     const u8 *sta_addr,
++					     const u8 *bssid, u8 macid)
++{
++	struct rtw89_wfo *wfo = host_ctx;
++	struct rtw89_dev *rtwdev = wfo->rtwdev;
++	struct ieee80211_sta *sta;
++
++	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS)
++		return;
++
++	rcu_read_lock();
++	sta = ieee80211_find_sta_by_ifaddr(rtwdev->hw, sta_addr,
++					   rtw89_wfo_bssid_arg(bssid));
++	if (!sta)
++		sta = rtw89_wfo_find_sta_by_macid(wfo, macid);
++	if (sta)
++		ieee80211_tx_shortcut_ack(sta);
++	rcu_read_unlock();
++}
++
+ static const struct rtl9617c_wfo_host_ops rtw89_wfo_host_ops = {
+ 	.read16 = rtw89_wfo_host_read16,
+ 	.read32 = rtw89_wfo_host_read32,
+@@ -1928,6 +1949,7 @@ static const struct rtl9617c_wfo_host_ops rtw89_wfo_host_ops = {
+ 	.replay_state = rtw89_wfo_host_replay_state,
+ 	.rx_shortcut_rate = rtw89_wfo_host_rx_shortcut_rate,
+ 	.sta_eosp = rtw89_wfo_host_sta_eosp,
++	.account_ni_tx_ack = rtw89_wfo_host_account_ni_tx_ack,
+ 	.sync_tx_pn = rtw89_wfo_host_sync_tx_pn,
+ 	.account_ni_tx_airtime = rtw89_wfo_host_account_ni_tx_airtime,
+ 	.sync_tx_seq = rtw89_wfo_host_sync_tx_seq,
+@@ -2934,6 +2956,7 @@ int rtw89_wfo_tx_request(struct rtw89_dev *rtwdev,
+ 		return -ENODEV;
+ 
+ 	tinfo.macid = desc_info->mac_id;
++	tinfo.port = desc_info->port;
+ 	tinfo.ch_dma = desc_info->ch_dma;
+ 	tinfo.ampdu_num = desc_info->ampdu_num;
+ 	tinfo.ampdu_density = desc_info->ampdu_density;
+@@ -2941,6 +2964,35 @@ int rtw89_wfo_tx_request(struct rtw89_dev *rtwdev,
+ 	tinfo.data_bw = desc_info->data_bw;
+ 	tinfo.data_rate = desc_info->data_rate;
+ 	tinfo.use_rate = desc_info->use_rate;
++	if (desc_info->is_bmc && !desc_info->use_rate && tx_req->rtwvif_link) {
++		const struct rtw89_chan *chan =
++			rtw89_chan_get(rtwdev, tx_req->rtwvif_link->chanctx_idx);
++		u16 base_rate = chan->band_type == RTW89_BAND_2G ?
++				RTW89_HW_RATE_CCK1 : RTW89_HW_RATE_OFDM6;
++		struct ieee80211_bss_conf *bss_conf;
++		u32 basic_rates = 0;
++		u16 rate;
++
++		rcu_read_lock();
++		bss_conf = rtw89_vif_rcu_dereference_link(tx_req->rtwvif_link,
++							  false);
++		if (bss_conf)
++			basic_rates = bss_conf->basic_rates;
++		rcu_read_unlock();
++
++		if (basic_rates)
++			rate = min_t(u16, __ffs(basic_rates) + base_rate,
++				     RTW89_HW_RATE_OFDM54);
++		else
++			rate = base_rate;
++
++		if ((info->flags & IEEE80211_TX_CTL_NO_CCK_RATE) ||
++		    (info->control.vif && info->control.vif->p2p))
++			rate = max_t(u16, rate, RTW89_HW_RATE_OFDM6);
++
++		tinfo.data_rate = rate;
++		tinfo.use_rate = true;
++	}
+ 	tinfo.agg_en = desc_info->agg_en;
+ 	tinfo.encap = !!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP);
+ 	tinfo.no_ack = !!(info->flags & IEEE80211_TX_CTL_NO_ACK);

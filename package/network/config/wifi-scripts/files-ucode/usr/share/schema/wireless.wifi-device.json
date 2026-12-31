@@ -454,7 +454,7 @@
 		"legacy_rates": {
 			"description": "Allow legacy 802.11b data rates (used by cell_density)",
 			"type": "boolean",
-			"default": false
+			"default": true
 		},
 		"local_pwr_constraint": {
 			"description": "Add Power Constraint element to Beacon and Probe Response frame",

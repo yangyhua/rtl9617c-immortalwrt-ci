@@ -1,0 +1,52 @@
+From: crysister <crysister@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:50:00 +0800
+Subject: [PATCH] mac80211: export ieee80211_tx_shortcut_ack() for WFO NI TX ACK accounting
+
+When downlink unicast frames are offloaded through the RTL9617C Packet
+Engine (PE1 NI), hardware TX ACKs bypass ieee80211_tx_status_ext() and
+never reset sta->deflink.status_stats.lost_packets. Occasional ARM-path
+TX failures then accumulate monotonically until mac80211 triggers
+cfg80211_cqm_pktloss_notify() and hostapd disassociates healthy STAs
+with DISASSOC_LOW_ACK.
+
+Export ieee80211_tx_shortcut_ack() so offload drivers can report
+confirmed hardware TX ACKs and reset lost_packets / refresh last_ack.
+
+---
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index 85d5af2..2af324d 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -7460,6 +7460,7 @@ void ieee80211_rx_shortcut_account(struct ieee80211_sta *sta, u8 tid,
+ 				   u32 mpdus, u32 msdus, u32 bytes);
+ void ieee80211_rx_shortcut_rate(struct ieee80211_sta *sta,
+ 				struct ieee80211_rx_status *status);
++void ieee80211_tx_shortcut_ack(struct ieee80211_sta *pubsta);
+ struct net_device *ieee80211_sta_get_netdev(struct ieee80211_sta *pubsta);
+ u16 ieee80211_sta_get_tx_seq(struct ieee80211_sta *pubsta, u8 tid);
+ void ieee80211_sta_set_tx_seq(struct ieee80211_sta *pubsta, u8 tid, u16 seq);
+diff --git a/net/mac80211/status.c b/net/mac80211/status.c
+index 7f7b4a8..67f463c 100644
+--- a/net/mac80211/status.c
++++ b/net/mac80211/status.c
+@@ -924,6 +924,20 @@ static void ieee80211_lost_packet(struct sta_info *sta,
+ 	sta->deflink.status_stats.lost_packets = 0;
+ }
+ 
++void ieee80211_tx_shortcut_ack(struct ieee80211_sta *pubsta)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++
++	sta->deflink.status_stats.last_ack = jiffies;
++	sta->deflink.status_stats.last_pkt_time = jiffies;
++	if (sta->deflink.status_stats.lost_packets)
++		sta->deflink.status_stats.lost_packets = 0;
++	if (sta->sdata->vif.type == NL80211_IFTYPE_STATION &&
++	    unlikely(sta->sdata->u.mgd.probe_send_count > 0))
++		sta->sdata->u.mgd.probe_send_count = 0;
++}
++EXPORT_SYMBOL_GPL(ieee80211_tx_shortcut_ack);
++
+ static int ieee80211_tx_get_rates(struct ieee80211_hw *hw,
+ 				  struct ieee80211_tx_info *info,
+ 				  int *retry_count)
